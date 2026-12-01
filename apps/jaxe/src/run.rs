@@ -394,6 +394,9 @@ pub fn run(
             jaxe_loader::submit_merge::apply_asked(image.base(), size);
             jaxe_loader::stream_limits::apply_asked(image.base(), size);
             jaxe_loader::stream_pump::apply_asked(image.base(), size);
+            jaxe_loader::title_quality::apply_asked(image.base(), size);
+            jaxe_loader::rt_preset::apply_asked(image.base(), size);
+            jaxe_loader::glass_ssr::apply_asked(image.base(), size);
         }
     }
     #[cfg(windows)]

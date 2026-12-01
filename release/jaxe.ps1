@@ -121,6 +121,13 @@ $Base = [ordered]@{
     JAXE_ECORE_OFFLOAD = 1
     JAXE_GPU_DETILE = 1
     JAXE_LEGACY_MUL = 'data'
+    JAXE_CARD_AWAKE = 1
+    JAXE_JOIN_BORROW = 1
+    JAXE_JOIN_SEND = 1
+    JAXE_INDIRECT_BATCH_WIDE = 1
+    JAXE_TITLE_CBV_ALIGN = 'all'
+    JAXE_TITLE_RING_PAGES = 64
+    JAXE_TITLE_PUMP_RETIRE = 1
 }
 
 # Tier: what this PC gets. Returns env overrides and a one-line summary.
