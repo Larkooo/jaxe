@@ -135,10 +135,9 @@ function Get-Tier($hw, $s, [bool]$NoMod = $false) {
     $q = $s.Quality
     if ($q -eq 'Auto') { $q = if ($hw.VramGB -ge 16) { 'High' } elseif ($hw.VramGB -ge 12) { 'Medium' } else { 'Low' } }
     switch ($q) {
-        # Leave headroom under the VRAM budget: Windows can shrink the budget during play, and what
-        # does not fit spills into system RAM (20-30x slower over PCIe). On 16 GB+ cards let Rust's
-        # VramTier::Gb16 (3-4 GB card buffers) manage buffer residency instead of clamping to 512 MB.
-        'High'   { $e.JAXE_TEXTURE_MAX = 2048 }
+        # Leave headroom under Windows' ~13.3 GB WDDM VRAM budget on 16 GB cards: crossing ~97%
+        # causes WDDM to evict allocations to system RAM over PCIe (GPU frame time jumps 30 -> 245 ms).
+        'High'   { $e.JAXE_TEXTURE_MAX = 1024; $e.JAXE_CARD_BUFFERS_MB = 512 }
         'Medium' { $e.JAXE_TEXTURE_MAX = 1024; $e.JAXE_TEXTURE_ROOM_PERCENT = 75; $e.JAXE_TEXTURE_KEEP_PERCENT = 60
                    $e.JAXE_CARD_BUFFERS_MB = 1024; $e.JAXE_CARD_WINDOWS_MB = 768; $e.JAXE_CARD_WINDOWS_PERCENT = 70
                    $e.JAXE_CARD_ROOM_FOR_TARGETS_MB = 2560 }
@@ -178,8 +177,8 @@ function Get-Tier($hw, $s, [bool]$NoMod = $false) {
     # Console profile: Series X (less flicker, fuller LODs) needs 32 GB RAM and a 16 GB card;
     # Series S makes the title itself use less memory (16 GB RAM PCs).
     $cp = $s.Console -replace ' \(.*$', ''
-    # Auto is Series S: Series X halves fps while driving (same build: 16.5 vs 30.0 median); pick it by hand.
-    if ($cp -eq 'Auto') { $cp = 'Series S' }
+    # Auto picks Series X (full LODs, 4K + FSR) on 16 GB VRAM / 24+ GB RAM PCs, Series S on smaller PCs.
+    if ($cp -eq 'Auto') { $cp = if ($hw.VramGB -ge 16 -and $hw.RamGB -ge 24) { 'Series X' } else { 'Series S' } }
     $console = if ($cp -eq 'Series X') { 'series-x' } else { 'series-s' }
     # FSR 4K swaps in a Series X frontend: with Series S the title exits at start.
     if ($console -eq 'series-s') { $e.JAXE_FSR_4K = '0' }
