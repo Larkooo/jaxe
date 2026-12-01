@@ -204,7 +204,6 @@ public static class EnvCatalog
             ["JAXE_UP_QUEUE_KEEP_MB"] = "256",
             ["JAXE_GPU_DETILE"] = "1",
             ["JAXE_LEGACY_MUL"] = "data",
-            ["JAXE_CARD_AWAKE"] = "1",
             ["JAXE_JOIN_BORROW"] = "1",
             ["JAXE_JOIN_SEND"] = "1",
             ["JAXE_INDIRECT_BATCH_WIDE"] = "1",
