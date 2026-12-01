@@ -109,7 +109,6 @@ $Base = [ordered]@{
     # Game buffers used in place on the card instead of copied back every frame (far less copy
     # time per frame), title-thread fill, and 64 KiB buffer pre-allocator during logos.
     JAXE_PORT_CONSTANTS = 1; JAXE_PORT_ALL = 1; JAXE_CARD_BUFFERS_MIN_MB = 1; JAXE_WINDOW_KB = 512
-    JAXE_BUFFERS_AHEAD = 4096
     # Constant views read in place, not copied into each list's scratch (less shared memory).
     JAXE_PORT_CBV = 1
     JAXE_FSR_4K = 'performance'; JAXE_FILL_TITLE = 2
@@ -119,14 +118,23 @@ $Base = [ordered]@{
     JAXE_WINDOWS_BAR_MB = 1024; JAXE_CARD_WINDOWS_MB = 2560
     JAXE_UP_QUEUE_KEEP_MB = 256
     JAXE_ECORE_OFFLOAD = 1
-    JAXE_GPU_DETILE = 1
     JAXE_LEGACY_MUL = 'data'
-    JAXE_JOIN_BORROW = 1
-    JAXE_JOIN_SEND = 1
-    JAXE_INDIRECT_BATCH_WIDE = 1
-    JAXE_TITLE_CBV_ALIGN = 'all'
-    JAXE_TITLE_RING_PAGES = 64
-    JAXE_TITLE_PUMP_RETIRE = 1
+    # Keep experimental VRAM/patch/detile overrides off by default until proven neutral-or-better
+    # on live 16 GB WDDM hardware (RX 7800 XT testing showed BVH_RESERVED + TITLE_CBV_ALIGN +
+    # BUFFERS_AHEAD + GPU_DETILE caused VRAM exhaustion, 3-6x larger buffer copies, and artifacts).
+    JAXE_BUFFERS_AHEAD = 0
+    JAXE_BVH_RESERVED = 0
+    JAXE_VRAM_RESERVE = 0
+    JAXE_GPU_DETILE = 0
+    JAXE_JOIN_BORROW = 0
+    JAXE_JOIN_SEND = 0
+    JAXE_INDIRECT_BATCH_WIDE = 0
+    JAXE_TITLE_CBV_ALIGN = '0'
+    JAXE_TITLE_RING_PAGES = 32
+    JAXE_TITLE_PUMP_RETIRE = 0
+    JAXE_TITLE_STREAM_LIMITS = 0
+    JAXE_TITLE_SUBMIT_MERGE = 0
+    JAXE_SKIP_PIPELINES = '240cb516c1af0bc3'
 }
 
 # Tier: what this PC gets. Returns env overrides and a one-line summary.
@@ -175,10 +183,10 @@ function Get-Tier($hw, $s, [bool]$NoMod = $false) {
     if ($t -le 12) { $e.JAXE_HELPER_PRIORITY = 0; $e.JAXE_SUBMIT_FRAMES = 1 }
 
     # Console profile: Series X (less flicker, fuller LODs) needs 32 GB RAM and a 16 GB card;
-    # Series S makes the title itself use less memory (16 GB RAM PCs).
+    # Series S makes the title itself use less memory. Auto stays Series S: Series X halves fps
+    # while driving (16.5 vs 30.0 median) and pushes 16 GB Windows WDDM VRAM to 99%.
     $cp = $s.Console -replace ' \(.*$', ''
-    # Auto picks Series X (full LODs, 4K + FSR) on 16 GB VRAM / 24+ GB RAM PCs, Series S on smaller PCs.
-    if ($cp -eq 'Auto') { $cp = if ($hw.VramGB -ge 16 -and $hw.RamGB -ge 24) { 'Series X' } else { 'Series S' } }
+    if ($cp -eq 'Auto') { $cp = 'Series S' }
     $console = if ($cp -eq 'Series X') { 'series-x' } else { 'series-s' }
     # FSR 4K swaps in a Series X frontend: with Series S the title exits at start.
     if ($console -eq 'series-s') { $e.JAXE_FSR_4K = '0' }
@@ -214,9 +222,9 @@ function Get-Tier($hw, $s, [bool]$NoMod = $false) {
         $res = "$natural $cp"
     }
 
-    # Upscaler: FSR 4 on RDNA4 (RX 9000); FSR 3.1 on RDNA3/RDNA2 (faster than INT8 FSR 4 on RX 7000/6000).
+    # Upscaler: FSR 4 (RDNA4 / RX 9000, or RX 7000/6000 with 2026 INT8 FSR 4.1 driver) or FSR 3.1.
     $up = ($s.Upscaler -replace ' \(.*$', '')
-    if ($up -eq 'Auto') { $up = if ($hw.Gen -eq 'RDNA4') { 'FSR 4' } else { 'FSR 3' } }
+    if ($up -eq 'Auto') { $up = if ($hw.Gen -in 'RDNA4', 'RDNA3', 'RDNA2') { 'FSR 4' } else { 'FSR 3' } }
     # FSR 4: RX 9000 always; RX 7000 / RX 6000 with a 2026 driver (AMD's INT8 FSR 4.1). The runtime asks the
     # driver and falls back to FSR 3.1 by itself when the card is not offered FSR 4 (said in the log).
     if ($up -eq 'FSR 4' -and $hw.Gen -notin 'RDNA4', 'RDNA3', 'RDNA2') { $up = 'FSR 3' }
