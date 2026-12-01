@@ -483,7 +483,7 @@ $s = Load-Settings
 if ($NoGui) { Start-Game $s $hw; exit }
 if ($Warm) {
     if (-not (Test-Ready $s)) { exit 1 }
-    Set-GameEnv $s (Get-Tier $hw $s); $p = Start-Process -FilePath (New-PrepCmd $hw $false) -WorkingDirectory $Root -NoNewWindow -Wait -PassThru; exit $p.ExitCode
+    $tier = Get-Tier $hw $s; Set-GameEnv $s $tier; $p = Start-Process -FilePath (New-PrepCmd $hw $tier.Console $false) -WorkingDirectory $Root -NoNewWindow -Wait -PassThru; exit $p.ExitCode
 }
 
 $Red = [Drawing.Color]::FromArgb(237, 28, 36); $Dark = [Drawing.Color]::FromArgb(20, 20, 22)
