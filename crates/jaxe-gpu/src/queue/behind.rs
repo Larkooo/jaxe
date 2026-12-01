@@ -116,6 +116,19 @@ pub(super) trait Work: Send {
     /// Told just before [`Work::go`] of a submission: the highest mark of
     /// what it is made of and of the waits its queue went past.
     fn marked(&mut self, _mark: u64) {}
+    /// Whether an unmet wait of this kind may borrow the writing queue's
+    /// pending submissions ahead of it (`JAXE_JOIN_BORROW`).
+    fn borrows(&self) -> bool {
+        false
+    }
+    /// Whether this submission meets `wait` via a bottom-of-pipe write.
+    fn meets(&self, _wait: &Self) -> bool {
+        false
+    }
+    /// Whether cross-queue borrowing is enabled (`JAXE_JOIN_BORROW`).
+    fn borrow_on() -> bool {
+        false
+    }
 }
 
 struct Entry<W> {
@@ -375,6 +388,131 @@ impl<W: Work> Lane<W> {
         }
     }
 
+    fn reinsert(state: &mut State<W>, entry: Entry<W>) {
+        let pos = state
+            .items
+            .iter()
+            .position(|e| e.number > entry.number)
+            .unwrap_or(state.items.len());
+        state.items.insert(pos, entry);
+    }
+
+    /// Looks ahead into other queues' pending entries (before `limit` and any
+    /// `Present`, up to 8 entries per queue, stopping at folded entries) for a
+    /// submission that meets `wait`.
+    fn borrow_plan(state: &State<W>, queue: usize, wait: &W, limit: u64) -> Option<(usize, usize)> {
+        const BORROW_DEPTH: usize = 8;
+        let present = state
+            .items
+            .iter()
+            .take_while(|e| e.number < limit)
+            .find(|e| e.what.shows())
+            .map_or(limit, |e| e.number);
+        let mut walked: Vec<(usize, usize, bool)> = Vec::new();
+        for e in state.items.iter().take_while(|e| e.number < present) {
+            if e.queue == queue {
+                continue;
+            }
+            let at = match walked.iter().position(|w| w.0 == e.queue) {
+                Some(at) => at,
+                None => {
+                    walked.push((e.queue, 0, false));
+                    walked.len() - 1
+                }
+            };
+            let w = &mut walked[at];
+            if w.2 {
+                continue;
+            }
+            if e.what.folded() || w.1 >= BORROW_DEPTH {
+                w.2 = true;
+                continue;
+            }
+            w.1 += 1;
+            if e.what.runs() && e.what.meets(wait) {
+                return Some((e.queue, w.1));
+            }
+        }
+        None
+    }
+
+    /// Borrows another queue's pending entries up to the submission that meets
+    /// `wait`, then retries taking `wait` along in the same pass.
+    #[allow(clippy::too_many_arguments)]
+    fn borrow(
+        &self,
+        taking: &mut W,
+        queue: usize,
+        wait: W,
+        limit: u64,
+        runs: &mut usize,
+        mark: &mut u64,
+        floor: &mut u64,
+    ) -> Result<(), W> {
+        if !W::borrow_on() {
+            return Err(wait);
+        }
+        let Some((other, count)) = Self::borrow_plan(&self.lock(), queue, &wait, limit) else {
+            return Err(wait);
+        };
+        let mut all = true;
+        for _ in 0..count {
+            let next = {
+                let mut state = self.lock();
+                let at = state
+                    .items
+                    .iter()
+                    .position(|e| e.queue == other && e.number < limit);
+                at.and_then(|at| state.items.remove(at))
+            };
+            let Some(Entry { number, queue: theirs_queue, what, mark: theirs }) = next else {
+                all = false;
+                break;
+            };
+            if what.folded() {
+                Self::reinsert(
+                    &mut self.lock(),
+                    Entry { number, queue: theirs_queue, what, mark: theirs },
+                );
+                all = false;
+                break;
+            }
+            let waits = what.ask().is_some() && what.raises();
+            match taking.take_along(what) {
+                Ok(run) => {
+                    *runs += usize::from(run);
+                    *mark = (*mark).max(theirs);
+                    if waits {
+                        let later = W::mark_later();
+                        if later != 0 {
+                            self.lock().raise(theirs_queue, later);
+                            *floor = (*floor).max(later);
+                        }
+                    }
+                }
+                Err(what) => {
+                    Self::reinsert(
+                        &mut self.lock(),
+                        Entry { number, queue: theirs_queue, what, mark: theirs },
+                    );
+                    all = false;
+                    break;
+                }
+            }
+        }
+        if all {
+            match taking.take_along(wait) {
+                Ok(run) => {
+                    *runs += usize::from(run);
+                    Ok(())
+                }
+                Err(wait) => Err(wait),
+            }
+        } else {
+            Err(wait)
+        }
+    }
+
     /// Does one entry: the oldest that is the first of its queue and free to
     /// run. Whether there was one. Only one thread calls this.
     fn step(&self, limit: u64, heads: &mut Vec<(u64, usize, Option<W::Ask>, bool, Option<bool>)>) -> bool {
@@ -535,6 +673,28 @@ impl<W: Work> Lane<W> {
                         }
                     }
                 }
+                Err(what) if what.borrows() => {
+                    match self.borrow(
+                        &mut entry.what,
+                        queue,
+                        what,
+                        limit,
+                        &mut runs,
+                        &mut mark,
+                        &mut floor,
+                    ) {
+                        Ok(()) => {
+                            mark = mark.max(theirs);
+                        }
+                        Err(what) => {
+                            Self::reinsert(
+                                &mut self.lock(),
+                                Entry { number, queue, what, mark: theirs },
+                            );
+                            break;
+                        }
+                    }
+                }
                 Err(what) => {
                     self.lock().items.insert(at, Entry { number, queue, what, mark: theirs });
                     break;
@@ -656,6 +816,29 @@ impl Work for Job {
 
     fn marked(&mut self, mark: u64) {
         crate::port_journal::set_mark(mark);
+    }
+
+    fn borrows(&self) -> bool {
+        matches!(self, Job::Value(_))
+    }
+
+    fn meets(&self, wait: &Job) -> bool {
+        let Job::Value(wait) = wait else {
+            return false;
+        };
+        let (lists, order) = match self {
+            Job::Run(_, lists, order) | Job::Joined(_, lists, order, ..) => (lists, order),
+            _ => return false,
+        };
+        order
+            .iter()
+            .rev()
+            .any(|&i| crate::host::will_meet(lists[i].host(), wait))
+    }
+
+    fn borrow_on() -> bool {
+        static ON: OnceLock<bool> = OnceLock::new();
+        *ON.get_or_init(|| std::env::var_os("JAXE_JOIN_BORROW").is_none_or(|v| v != "0"))
     }
 
     fn met(ask: &Ask) -> bool {

@@ -4720,6 +4720,7 @@ mod panel;
 mod place;
 pub(crate) mod rec;
 mod send;
+mod joints;
 mod preludes;
 mod upq;
 pub(crate) use send::{goes_as_words, words_under};
@@ -7214,14 +7215,33 @@ impl Host {
             // SAFETY: closed lists; the fence is ours.
             let signalled = {
                 let _p2_exec = crate::phase2_prof::span(crate::phase2_prof::t::SUB_EXEC_LISTS);
-                unsafe {
+                if joints::on()
+                    && !cuts.is_empty()
+                    && let Some(joint_lists) = joints::take(self, cuts.len(), *submitted)
+                {
+                    let mut combined = Vec::with_capacity(lists.len() + joint_lists.len());
                     let mut from = 0;
-                    for to in cuts.into_iter().chain([lists.len()]) {
-                        crate::phase2_prof::inc(crate::phase2_prof::c::COM_EXEC_LISTS);
-                        self.queue.ExecuteCommandLists(&lists[from..to]);
+                    for (to, joint) in cuts.into_iter().zip(joint_lists) {
+                        combined.extend_from_slice(&lists[from..to]);
+                        combined.push(Some(joint));
                         from = to;
                     }
-                    self.queue.Signal(&self.fence, *submitted)
+                    combined.extend_from_slice(&lists[from..]);
+                    unsafe {
+                        crate::phase2_prof::inc(crate::phase2_prof::c::COM_EXEC_LISTS);
+                        self.queue.ExecuteCommandLists(&combined);
+                        self.queue.Signal(&self.fence, *submitted)
+                    }
+                } else {
+                    unsafe {
+                        let mut from = 0;
+                        for to in cuts.into_iter().chain([lists.len()]) {
+                            crate::phase2_prof::inc(crate::phase2_prof::c::COM_EXEC_LISTS);
+                            self.queue.ExecuteCommandLists(&lists[from..to]);
+                            from = to;
+                        }
+                        self.queue.Signal(&self.fence, *submitted)
+                    }
                 }
             };
             awake::sent(&self.device);
@@ -8978,11 +8998,12 @@ impl HostList {
     /// and the state the buffer is in. Every batch of a recording has a place
     /// of its own: the executions before it may still read theirs.
     pub(crate) fn batch_place(&self) -> Option<(ID3D12Resource, u32, D3D12_RESOURCE_STATES)> {
-        use crate::indirect::batch::{JOBS, SLOT};
+        use crate::indirect::batch::{SLOT, Shape};
+        let jobs = Shape::current().jobs;
         let mut args = self.batch_args.lock().unwrap_or_else(|e| e.into_inner());
         let (buffer, i) = ((args.1 / BATCHES) as usize, args.1 % BATCHES);
         if buffer == args.0.len() {
-            let size = u64::from(BATCHES * JOBS * SLOT);
+            let size = u64::from(BATCHES * jobs * SLOT);
             let made = take_batch_buffer(size)?;
             args.0.push(made);
         }
@@ -8990,7 +9011,7 @@ impl HostList {
         // (Its first batch finds it as the recording before left it:
         // `batches_common`.)
         let state = if i == 0 { D3D12_RESOURCE_STATE_COMMON } else { D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT };
-        Some((args.0[buffer].clone(), i * JOBS * SLOT, state))
+        Some((args.0[buffer].clone(), i * jobs * SLOT, state))
     }
 
     /// Before the list closes: the scratch buffers of the batched clamps go
