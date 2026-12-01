@@ -56,6 +56,43 @@ pub const CAPS: Window = Window {
     ],
 };
 
+/// Native title texture level pool cap (`vic_InitStreamingBudgets`: 6,236 MB on
+/// Series X, 3,977 MB on Series S). Lowering via `JAXE_TITLE_TEX_POOL_MB` lets
+/// the game's own priority manager trim distant mip levels before WDDM spills
+/// PC VRAM over PCIe.
+pub const POOL: Window = Window {
+    at: 0x247_9690,
+    bytes: &[
+        0x48, 0x83, 0xec, 0x28, 0xe8, 0xa7, 0xba, 0xbf, 0xfd, 0x84, 0xc0, 0xb8, 0x00, 0x00, 0x50,
+        0x40, 0xb9, 0x00, 0x00, 0xf0, 0x73, 0xba, 0x00, 0x00, 0x60, 0x0f, 0x41, 0xb9, 0x00, 0x00,
+        0x00, 0x01, 0x41, 0xba, 0x00, 0x00, 0x00, 0x04, 0x41, 0xb8, 0x00, 0x00, 0x80, 0x0c, 0x49,
+        0xbb, 0x00, 0x00, 0xc0, 0x85, 0x01, 0x00, 0x00, 0x00, 0x48, 0x0f, 0x45, 0xc8, 0xb8, 0x00,
+        0x00, 0x00, 0x06, 0x4d, 0x0f, 0x45, 0xd1, 0x41, 0xb9, 0x00, 0x00, 0x90, 0xf8, 0x48, 0x0f,
+        0x45, 0xd0, 0xb8, 0x00, 0x00, 0x40, 0x06, 0x4d, 0x0f, 0x45, 0xd9, 0x4c, 0x0f, 0x45, 0xc0,
+        0x45, 0x31, 0xc9, 0x48, 0x89, 0x15, 0xf4, 0x8f, 0x45, 0x07, 0x4c, 0x89, 0x15, 0x0d, 0x90,
+        0x45, 0x07, 0x48, 0xc7, 0x05, 0x0a, 0x90, 0x45, 0x07, 0x00, 0x00, 0x80, 0x00, 0x48, 0x89,
+        0x0d, 0xd3, 0x8f, 0x45, 0x07, 0x48, 0xc7, 0x05, 0xe0, 0x8f, 0x45, 0x07, 0x00, 0x00, 0x00,
+        0x05, 0x48, 0x89, 0x05, 0xe1, 0x8f, 0x45, 0x07, 0x4c, 0x89, 0x15, 0xf2, 0x8f, 0x45, 0x07,
+        0x48, 0xc7, 0x05, 0xef, 0x8f, 0x45, 0x07, 0x00, 0x00, 0x10, 0x00, 0x4c, 0x89, 0x1d, 0x28,
+        0x49, 0x7c, 0x07,
+    ],
+    fields: &[
+        Field { at: 0x2e, width: 4, original: 0x85c0_0000 },
+        Field { at: 0x32, width: 4, original: 0x1 },
+        Field { at: 0x45, width: 4, original: 0xf890_0000 },
+    ],
+};
+
+pub fn parse_pool(spec: &str) -> Option<u32> {
+    spec.trim().parse::<u32>().ok().filter(|mb| (1_024..=6_236).contains(mb))
+}
+
+pub fn pool_values(mb: u32) -> [u32; 3] {
+    let bytes = u64::from(mb) << 20;
+    let small = u64::from(POOL.fields[2].original).min(bytes);
+    [bytes as u32, (bytes >> 32) as u32, small as u32]
+}
+
 pub fn parse_ring(spec: &str) -> Option<u32> {
     spec.trim().parse::<u32>().ok().filter(|n| (16..=64).contains(n))
 }
@@ -140,6 +177,19 @@ pub unsafe fn apply_asked(base: usize, size: usize) {
             tracing::info!(?vals, "patched title texture job caps");
         }
     }
+    if let Ok(spec) = std::env::var("JAXE_TITLE_TEX_POOL_MB")
+        && let Some(mb) = parse_pool(&spec)
+        && mb < 6_236
+    {
+        // SAFETY: caller guarantees mapped unexecuted image.
+        let done = unsafe { apply(base, size, &POOL, &pool_values(mb)) };
+        if done == Patched::Done {
+            println!(
+                "streaming: capped title texture level pool to {mb} MB (JAXE_TITLE_TEX_POOL_MB; stock 6236 MB)"
+            );
+            tracing::info!(mb, "patched title texture level pool cap");
+        }
+    }
 }
 
 #[cfg(test)]
@@ -148,7 +198,7 @@ mod tests {
 
     #[test]
     fn field_originals_match_window_bytes() {
-        for window in [&RING, &CAPS] {
+        for window in [&RING, &CAPS, &POOL] {
             for f in window.fields {
                 let mut b = [0u8; 4];
                 b[..f.width].copy_from_slice(&window.bytes[f.at..f.at + f.width]);
@@ -157,5 +207,6 @@ mod tests {
         }
         assert!(with_values(&RING, &[256, 32]).is_some());
         assert!(with_values(&CAPS, &[2048, 1024, 256]).is_some());
+        assert!(with_values(&POOL, &pool_values(4096)).is_some());
     }
 }

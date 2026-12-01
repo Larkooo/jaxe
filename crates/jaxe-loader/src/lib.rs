@@ -23,6 +23,7 @@
 
 #[cfg(windows)]
 mod console_insn;
+pub mod constant_ring;
 mod crash;
 #[cfg(windows)]
 pub mod descriptor_sites;
@@ -33,6 +34,7 @@ pub(crate) mod publish;
 pub mod resolution;
 pub mod resolve;
 pub mod stream_limits;
+pub mod stream_pump;
 pub mod submit_merge;
 #[cfg(all(windows, feature = "diagnostics"))]
 mod profile;

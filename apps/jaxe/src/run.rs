@@ -390,8 +390,10 @@ pub fn run(
         // SAFETY: the image stays mapped and nothing of it has run yet.
         unsafe {
             jaxe_loader::resolution::apply_always(image.base(), size);
+            jaxe_loader::constant_ring::apply_asked(image.base(), size);
             jaxe_loader::submit_merge::apply_asked(image.base(), size);
             jaxe_loader::stream_limits::apply_asked(image.base(), size);
+            jaxe_loader::stream_pump::apply_asked(image.base(), size);
         }
     }
     #[cfg(windows)]
