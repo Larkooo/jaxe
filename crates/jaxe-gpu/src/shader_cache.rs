@@ -143,6 +143,10 @@ fn build() -> [u8; BUILD_LEN] {
         if jaxe_shader::emit::constants_raw() {
             bytes.extend_from_slice(b"JAXE_PORT_CBV=1");
         }
+        if let Some(form) = jaxe_shader::emit::legacy_mul_key() {
+            bytes.extend_from_slice(b"JAXE_LEGACY_MUL=");
+            bytes.extend_from_slice(form.as_bytes());
+        }
         bytes
     });
     let mut hash = blake3::Hasher::new();

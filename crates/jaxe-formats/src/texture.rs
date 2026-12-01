@@ -160,6 +160,33 @@ pub struct Tail {
     pub y: u32,
 }
 
+/// Packed GFX10.3 addressing parameters for GPU compute detiling of one
+/// 2D non-XOR tiled subresource (see [`Layout::gpu_detile_info`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct GpuDetileInfo {
+    /// Byte offset of this slice and mip inside the raw tiled texture buffer.
+    pub src_base: u32,
+    /// Width and height of this mip in elements (texels or 4x4 BC blocks).
+    pub width: u32,
+    pub height: u32,
+    /// Element size in bytes (4, 8, or 16).
+    pub element_bytes: u32,
+    /// Macro-block log2 dimensions (`bw = 1 << bw_log2`, `bh = 1 << bh_log2`).
+    pub bw_log2: u32,
+    pub bh_log2: u32,
+    /// Macro-block byte size log2 (`8`, `12`, or `16`).
+    pub block_log2: u32,
+    /// Macro-blocks per padded row (`mip.pitch >> bw_log2`).
+    pub blocks_per_row: u32,
+    /// Mip-tail element shift (`0` for non-tail mips).
+    pub tail_x: u32,
+    pub tail_y: u32,
+    /// Packed 4-bit target bit positions for intra-block X bits `0..bw_log2`.
+    pub x_bits: u32,
+    /// Packed 4-bit target bit positions for intra-block Y bits `0..bh_log2`.
+    pub y_bits: u32,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Layout {
     pub desc: Desc,
@@ -672,6 +699,61 @@ impl Layout {
     ) -> Result<(), Error> {
         self.checked_mip::<true>(tiled_len, mip, slice, linear_len, row_pitch, depth_pitch)
             .map(|_| ())
+    }
+
+    /// Packed GFX10.3 addressing parameters for GPU compute detiling of a
+    /// 2D non-XOR tiled subresource (`SW_256B/4KB/64KB_S/D`, single-sampled,
+    /// 4-, 8- or 16-byte elements). Returns `None` for linear, 3D/thick, XOR,
+    /// MSAA, 1-/2-byte, or >4 GiB layouts (caller falls back to CPU detile).
+    pub fn gpu_detile_info(&self, mip: u32, slice: u32) -> Option<GpuDetileInfo> {
+        if self.thick
+            || self.desc.dimension != Dimension::Tex2d
+            || self.desc.samples != 1
+            || self.desc.swizzle == Swizzle::LINEAR
+            || self.desc.swizzle.xor()
+            || self.desc.element_bytes < 4
+            || !self.addressable()
+        {
+            return None;
+        }
+        let m = self.mips.get(mip as usize)?;
+        if slice >= self.slices {
+            return None;
+        }
+        let block_log2 = self.desc.swizzle.block_log2()?;
+        if block_log2 == 0 || block_log2 > 16 {
+            return None;
+        }
+        let element_log2 = self.desc.element_bytes.trailing_zeros();
+        let kind = usize::from(self.desc.swizzle.display());
+        let axes = pattern(kind, element_log2, block_log2);
+        let [bw, bh, _] = self.block;
+        let bw_log2 = bw.trailing_zeros();
+        let bh_log2 = bh.trailing_zeros();
+        if bw_log2 > 8 || bh_log2 > 8 || axes[0].len() != bw_log2 as usize || axes[1].len() != bh_log2 as usize {
+            return None;
+        }
+        let pack = |bits: &[u32]| -> u32 {
+            bits.iter()
+                .enumerate()
+                .fold(0u32, |acc, (i, &bit)| acc | ((bit & 0xF) << (i * 4)))
+        };
+        let src_base = u32::try_from(u64::from(slice) * self.slice_size + m.offset).ok()?;
+        let (tail_x, tail_y) = m.tail.map_or((0, 0), |t| (t.x, t.y));
+        Some(GpuDetileInfo {
+            src_base,
+            width: m.width,
+            height: m.height,
+            element_bytes: self.desc.element_bytes,
+            bw_log2,
+            bh_log2,
+            block_log2,
+            blocks_per_row: m.pitch >> bw_log2,
+            tail_x,
+            tail_y,
+            x_bits: pack(&axes[0]),
+            y_bits: pack(&axes[1]),
+        })
     }
 
     /// Copies one subresource out of tiled memory (the whole texture,
@@ -1658,5 +1740,66 @@ mod tests {
             Err(Error::TooSmall)
         );
         assert_eq!(l.offset(0, 64, 0, 0), Err(Error::Invalid));
+    }
+
+    #[test]
+    fn gpu_detile_info_matches_layout_offset_across_all_modes() {
+        let scatter = |coord: u32, map_bits: u32, nbits: u32| -> u32 {
+            let mut off = 0u32;
+            for i in 0..8u32 {
+                if i < nbits && ((coord >> i) & 1) != 0 {
+                    off |= 1u32 << ((map_bits >> (i * 4)) & 0xF);
+                }
+            }
+            off
+        };
+        let swizzles = [
+            Swizzle::SW_256B_S,
+            Swizzle::SW_256B_D,
+            Swizzle::SW_4KB_S,
+            Swizzle::SW_4KB_D,
+            Swizzle::SW_64KB_S,
+            Swizzle::SW_64KB_D,
+        ];
+        for swizzle in swizzles {
+            for &(element_bytes, block) in &[(4u32, 1u32), (8, 4), (16, 4), (16, 1)] {
+                let d = Desc {
+                    dimension: Dimension::Tex2d,
+                    width: 260,
+                    height: 140,
+                    depth: 2,
+                    mips: 7,
+                    element_bytes,
+                    block,
+                    samples: 1,
+                    swizzle,
+                };
+                let layout = Layout::new(&d).unwrap();
+                for slice in 0..layout.slices {
+                    for mip in 0..d.mips {
+                        let info = layout
+                            .gpu_detile_info(mip, slice)
+                            .expect("2D non-XOR >=4B layout must support GPU detile");
+                        for y in 0..info.height {
+                            for x in 0..info.width {
+                                let xs = x + info.tail_x;
+                                let ys = y + info.tail_y;
+                                let block_idx = (ys >> info.bh_log2) * info.blocks_per_row + (xs >> info.bw_log2);
+                                let in_block = scatter(xs & ((1u32 << info.bw_log2) - 1), info.x_bits, info.bw_log2)
+                                    | scatter(ys & ((1u32 << info.bh_log2) - 1), info.y_bits, info.bh_log2);
+                                let gpu_off = u64::from(info.src_base)
+                                    + (u64::from(block_idx) << info.block_log2)
+                                    + u64::from(in_block);
+                                let ref_off = layout.offset(mip, x, y, slice).unwrap();
+                                assert_eq!(
+                                    gpu_off, ref_off,
+                                    "mismatch at swizzle={swizzle:?} bpe={element_bytes} slice={slice} mip={mip} ({x},{y})"
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+        }
     }
 }

@@ -5175,6 +5175,7 @@ impl Host {
 
     /// Reclaim idle NON_LOCAL/shared memory pools after an `E_OUTOFMEMORY`.
     fn reclaim_for_oom(&self) {
+        crate::texdetile::drop_scratch();
         self.emergency_reclaim(true, "E_OUTOFMEMORY");
     }
 
