@@ -120,6 +120,25 @@ pub(crate) struct Shadow {
     self_weak: std::sync::OnceLock<std::sync::Weak<Shadow>>,
 }
 
+struct ReservedMem {
+    ptr: *mut u8,
+}
+
+// SAFETY: owned `VirtualAlloc(..., MEM_RESERVE, ...)` range freed on drop.
+unsafe impl Send for ReservedMem {}
+// SAFETY: as above.
+unsafe impl Sync for ReservedMem {}
+
+impl Drop for ReservedMem {
+    fn drop(&mut self) {
+        use windows_sys::Win32::System::Memory::{MEM_RELEASE, VirtualFree};
+        if !self.ptr.is_null() {
+            // SAFETY: base pointer returned by `VirtualAlloc`.
+            unsafe { VirtualFree(self.ptr.cast(), 0, MEM_RELEASE) };
+        }
+    }
+}
+
 /// CPU-side backing for a copy whose shader-visible buffer lives in local VRAM.
 enum CardCpu {
     /// Traditional D3D12 `NON_LOCAL` (`L0`) shared buffer (used when
@@ -129,6 +148,9 @@ enum CardCpu {
     /// sized to exact `len.next_multiple_of(64)` instead of 64 KiB padding.
     /// Held here to keep the backing allocation alive for `Shadow::data`.
     Cpu(#[allow(dead_code)] Box<[u8]>),
+    /// Demand-committed virtual reservation (used by the single-reserved-buffer
+    /// RT BVH arena in `crate::memory`: only committed 64 MiB slabs consume RAM).
+    Reserved(#[allow(dead_code)] ReservedMem),
     /// Zero-staging direct VRAM mode for read-only loose windows: no duplicate
     /// CPU copy and no `NON_LOCAL` GPU buffer (`send::take` reads title memory
     /// safely via `copy_mapped`).
@@ -284,7 +306,7 @@ fn send_own_enabled() -> bool {
 
 /// Whether card buffers may keep their CPU-side reference in plain host heap
 /// memory (`CardCpu::Cpu`) instead of a D3D12 `NON_LOCAL` shared buffer.
-fn card_cpu_heap_ok() -> bool {
+pub(crate) fn card_cpu_heap_ok() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| {
         send_own_enabled()
@@ -5257,7 +5279,7 @@ impl Shadow {
         let before = card.before.lock().unwrap_or_else(|e| e.into_inner()).clone();
         let staging = match &card.cpu {
             CardCpu::Gpu(res) => res,
-            CardCpu::Cpu(_) | CardCpu::Direct => &self.buffer,
+            CardCpu::Cpu(_) | CardCpu::Reserved(_) | CardCpu::Direct => &self.buffer,
         };
         Some((staging, before, card.size))
     }
@@ -6372,6 +6394,43 @@ pub(crate) fn by_address(start: u64, len: u64) -> Option<Arc<Shadow>> {
     let shadow = Arc::new(shadow);
     register_carded(&shadow);
     Some(shadow)
+}
+
+/// Wraps a single D3D12 reserved buffer (`CreateReservedResource`) and its
+/// matching demand-committed CPU virtual range (`VirtualAlloc(..., MEM_RESERVE)`)
+/// as one `Shadow` copy so all RT BVH arenas share a single UAV descriptor.
+///
+/// # Safety
+/// `cpu_base` must be the base pointer of a `VirtualAlloc(..., MEM_RESERVE, ...)`
+/// reservation of `len` bytes whose ownership transfers to this `Shadow`.
+pub(crate) unsafe fn by_address_reserved(
+    start: u64,
+    len: u64,
+    buffer: ID3D12Resource,
+    cpu_base: *mut u8,
+) -> Arc<Shadow> {
+    // SAFETY: live reserved D3D12 buffer.
+    let gpu = unsafe { buffer.GetGPUVirtualAddress() };
+    let mut shadow = Shadow::new(buffer, cpu_base, gpu, start, len);
+    shadow.window = true;
+    shadow.changes_only.store(true, Ordering::Relaxed);
+    shadow.card = Some(Card {
+        cpu: CardCpu::Reserved(ReservedMem { ptr: cpu_base }),
+        before: Mutex::default(),
+        dirty: Mutex::default(),
+        sent: Mutex::default(),
+        touched: Default::default(),
+        size: len,
+    });
+    let shadow = Arc::new(shadow);
+    register_carded(&shadow);
+    shadow
+}
+
+/// Accounts a newly mapped VRAM heap slab in the reserved BVH arena.
+pub(crate) fn note_reserved_bvh_slab(bytes: u64) {
+    BY_ADDRESS_CARD_BYTES.fetch_add(bytes, Ordering::Relaxed);
+    WINDOW_CARD_BYTES.fetch_add(bytes, Ordering::Relaxed);
 }
 
 /// Copies of title memory outside buffers, by (start, length).

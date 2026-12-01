@@ -82,6 +82,41 @@ const COPIES: u32 = (1 << 12) - 1;
 const PAGE: u64 = 1 << 16;
 /// An arena's bytes.
 const ARENA: u64 = 64 << 20;
+/// Total virtual span of the single reserved BVH arena (`2 GiB = 32 x 64 MiB`),
+/// fitting inside a single 32-bit raw UAV so every lane in an RDNA Wave64 reads
+/// the same descriptor without waterfall loops (`JAXE_BVH_RESERVED`, on by default).
+const RESERVED_ARENA_BYTES: u64 = 2 << 30;
+
+fn bvh_reserved_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("JAXE_BVH_RESERVED").is_none_or(|v| v != "0"))
+}
+
+struct ReservedArena {
+    /// Single copy index in `Memory::copies` shared by all mapped 64 MiB slabs.
+    copy: usize,
+    /// Base of the 2 GiB `MEM_RESERVE | MEM_WRITE_WATCH` title-side virtual range.
+    title_base: usize,
+    /// Base of the 2 GiB `MEM_RESERVE` Shadow CPU-side virtual range (owned by Shadow).
+    cpu_base: *mut u8,
+    /// Bytes committed and tile-mapped so far (multiple of `ARENA`).
+    committed: u64,
+    /// Backing 64 MiB `DEFAULT` VRAM heaps mapped into the reserved buffer.
+    heaps: Vec<ID3D12Heap>,
+}
+
+// SAFETY: accessed only under `MEMORY`'s mutex; `ID3D12Heap` is free-threaded.
+unsafe impl Send for ReservedArena {}
+
+impl Drop for ReservedArena {
+    fn drop(&mut self) {
+        use windows_sys::Win32::System::Memory::{MEM_RELEASE, VirtualFree};
+        if self.title_base != 0 {
+            // SAFETY: base pointer returned by `VirtualAlloc(..., MEM_RESERVE, ...)`.
+            unsafe { VirtualFree(self.title_base as *mut _, 0, MEM_RELEASE) };
+        }
+    }
+}
 /// What is compared at a time.
 const PIECE: usize = 4096;
 /// Pages held, at most (3 GiB).
@@ -153,6 +188,10 @@ struct Memory {
     numbers: HashMap<usize, usize>,
     /// Arenas: place in `copies`, address.
     arenas: Vec<(usize, usize)>,
+    /// Single-reserved-buffer 2 GiB BVH arena (`JAXE_BVH_RESERVED`) so all RT
+    /// arenas share one UAV descriptor and avoid RDNA per-lane waterfall loops.
+    reserved: Option<ReservedArena>,
+    reserved_failed: bool,
     /// By title page.
     pages: HashMap<u64, Held>,
     /// Their numbers in the order they came, and where the sweep is.
@@ -259,6 +298,8 @@ impl Memory {
             copies: Vec::new(),
             numbers: HashMap::new(),
             arenas: Vec::new(),
+            reserved: None,
+            reserved_failed: false,
             pages: HashMap::new(),
             order: Vec::new(),
             sweep: 0,
@@ -407,8 +448,219 @@ impl Memory {
         true
     }
 
+    /// Maps one 64 MiB VRAM heap slab into the single 2 GiB reserved BVH arena
+    /// (`JAXE_BVH_RESERVED`) so all RT BVH arenas share a single UAV descriptor.
+    fn try_reserved_slab(&mut self) -> bool {
+        use windows_sys::Win32::System::Memory::{
+            MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_NOACCESS, PAGE_READWRITE, VirtualAlloc,
+            VirtualFree,
+        };
+        const MEM_WRITE_WATCH: u32 = 0x20_0000;
+        if !bvh_reserved_on() || self.reserved_failed || !crate::shadow::card_cpu_heap_ok() {
+            return false;
+        }
+        let Some(host) = host() else {
+            return false;
+        };
+        if self.reserved.is_none() {
+            let mut opts = D3D12_FEATURE_DATA_D3D12_OPTIONS::default();
+            // SAFETY: feature struct of exact size.
+            let tiled_ok = unsafe {
+                host.device
+                    .CheckFeatureSupport(
+                        D3D12_FEATURE_D3D12_OPTIONS,
+                        (&raw mut opts).cast(),
+                        size_of::<D3D12_FEATURE_DATA_D3D12_OPTIONS>() as u32,
+                    )
+                    .is_ok()
+                    && opts.TiledResourcesTier != D3D12_TILED_RESOURCES_TIER_NOT_SUPPORTED
+            };
+            if !tiled_ok {
+                self.reserved_failed = true;
+                return false;
+            }
+            let desc = D3D12_RESOURCE_DESC {
+                Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+                Alignment: 0,
+                Width: RESERVED_ARENA_BYTES,
+                Height: 1,
+                DepthOrArraySize: 1,
+                MipLevels: 1,
+                Format: windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_UNKNOWN,
+                SampleDesc: windows::Win32::Graphics::Dxgi::Common::DXGI_SAMPLE_DESC {
+                    Count: 1,
+                    Quality: 0,
+                },
+                Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+                Flags: D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+            };
+            let mut buffer: Option<ID3D12Resource> = None;
+            // SAFETY: valid buffer desc for CreateReservedResource.
+            let created = unsafe {
+                host.device.CreateReservedResource(
+                    &desc,
+                    D3D12_RESOURCE_STATE_COMMON,
+                    None,
+                    &mut buffer,
+                )
+            };
+            let Some(buffer) = created.ok().and(buffer) else {
+                self.reserved_failed = true;
+                return false;
+            };
+            crate::host::name(&buffer, || "title memory by address: single reserved BVH arena (2 GiB)".into());
+            // SAFETY: plain virtual address reservations (0 bytes committed yet).
+            let title_base = unsafe {
+                VirtualAlloc(
+                    std::ptr::null(),
+                    RESERVED_ARENA_BYTES as usize,
+                    MEM_RESERVE | MEM_WRITE_WATCH,
+                    PAGE_NOACCESS,
+                )
+            } as usize;
+            if title_base == 0 {
+                self.reserved_failed = true;
+                return false;
+            }
+            // SAFETY: plain virtual address reservation (0 bytes committed yet).
+            let cpu_base = unsafe {
+                VirtualAlloc(
+                    std::ptr::null(),
+                    RESERVED_ARENA_BYTES as usize,
+                    MEM_RESERVE,
+                    PAGE_NOACCESS,
+                )
+            } as *mut u8;
+            if cpu_base.is_null() {
+                // SAFETY: `title_base` was just allocated by `VirtualAlloc`.
+                unsafe { VirtualFree(title_base as *mut _, 0, MEM_RELEASE) };
+                self.reserved_failed = true;
+                return false;
+            }
+            // SAFETY: `cpu_base` ownership transfers to the `Shadow`.
+            let shadow = unsafe {
+                crate::shadow::by_address_reserved(
+                    title_base as u64,
+                    RESERVED_ARENA_BYTES,
+                    buffer,
+                    cpu_base,
+                )
+            };
+            let Some(copy) = self.number(shadow) else {
+                // SAFETY: `title_base` was allocated by `VirtualAlloc` (`cpu_base` is freed with `shadow`).
+                unsafe { VirtualFree(title_base as *mut _, 0, MEM_RELEASE) };
+                self.reserved_failed = true;
+                return false;
+            };
+            tracing::info!(
+                copy,
+                mb = RESERVED_ARENA_BYTES >> 20,
+                "title memory by address: single reserved BVH arena active (JAXE_BVH_RESERVED) — all arenas share one UAV descriptor"
+            );
+            self.reserved = Some(ReservedArena {
+                copy,
+                title_base,
+                cpu_base,
+                committed: 0,
+                heaps: Vec::new(),
+            });
+        }
+        let Some(r) = self.reserved.as_mut() else {
+            return false;
+        };
+        if r.committed + ARENA > RESERVED_ARENA_BYTES {
+            return false;
+        }
+        // Keep >=5% VRAM budget headroom; if VRAM is tight, fall back to standard
+        // per-arena allocation which can spill cleanly into shared system RAM.
+        if host
+            .video_memory()
+            .is_some_and(|[budget, used, ..]| budget > 0 && used + ARENA >= budget / 100 * 95)
+        {
+            return false;
+        }
+        let heap_desc = D3D12_HEAP_DESC {
+            SizeInBytes: ARENA,
+            Properties: D3D12_HEAP_PROPERTIES {
+                Type: D3D12_HEAP_TYPE_DEFAULT,
+                ..Default::default()
+            },
+            Alignment: PAGE,
+            Flags: D3D12_HEAP_FLAG_ALLOW_ONLY_BUFFERS,
+        };
+        let mut heap: Option<ID3D12Heap> = None;
+        // SAFETY: plain 64 MiB default buffer heap creation.
+        if unsafe { host.device.CreateHeap(&heap_desc, &mut heap) }.is_err() {
+            return false;
+        }
+        let Some(heap) = heap else {
+            return false;
+        };
+        let slab_off = r.committed;
+        let slab_title = r.title_base + slab_off as usize;
+        // SAFETY: committing one 64 MiB slab inside our own 2 GiB reservations.
+        let (ok_title, ok_cpu) = unsafe {
+            let a = VirtualAlloc(slab_title as *const _, ARENA as usize, MEM_COMMIT, PAGE_READWRITE);
+            let b = VirtualAlloc(
+                r.cpu_base.add(slab_off as usize).cast(),
+                ARENA as usize,
+                MEM_COMMIT,
+                PAGE_READWRITE,
+            );
+            (!a.is_null(), !b.is_null())
+        };
+        if !ok_title || !ok_cpu {
+            return false;
+        }
+        let tiles = (ARENA / PAGE) as u32;
+        let coord = D3D12_TILED_RESOURCE_COORDINATE {
+            X: (slab_off / PAGE) as u32,
+            Y: 0,
+            Z: 0,
+            Subresource: 0,
+        };
+        let region = D3D12_TILE_REGION_SIZE {
+            NumTiles: tiles,
+            ..Default::default()
+        };
+        let range_flag = D3D12_TILE_RANGE_FLAG_NONE;
+        let heap_start = 0u32;
+        let range_count = tiles;
+        let copy = r.copy;
+        let reserved_buf = &self.copies[copy].buffer;
+        // SAFETY: live reserved buffer + live 64 MiB heap; executes in queue order
+        // ahead of any command list submitted afterwards that references this slab.
+        unsafe {
+            host.queue().UpdateTileMappings(
+                reserved_buf,
+                1,
+                Some(&raw const coord),
+                Some(&raw const region),
+                &heap,
+                1,
+                Some(&raw const range_flag),
+                Some(&raw const heap_start),
+                Some(&raw const range_count),
+                D3D12_TILE_MAPPING_FLAG_NONE,
+            );
+        }
+        crate::shadow::note_reserved_bvh_slab(ARENA);
+        r.heaps.push(heap);
+        r.committed += ARENA;
+        self.arenas.push((copy, slab_title));
+        self.free.extend(
+            (0..(ARENA / PAGE) as usize)
+                .rev()
+                .map(|i| (copy, slab_title + i * PAGE as usize)),
+        );
+        true
+    }
+
     /// Another arena's pages.
     fn another(&mut self) -> bool {
+        if self.try_reserved_slab() {
+            return true;
+        }
         let Some(at) = crate::upload::reserve(ARENA as usize) else {
             return false;
         };
@@ -766,9 +1018,15 @@ impl Memory {
     fn bring_up(&self, list: &HostList) {
         let (start, len) = self.directory.1.span();
         self.directory.1.refresh(list, start, len);
-        for shadow in &self.copies {
+        for (n, shadow) in self.copies.iter().enumerate() {
             let (start, len) = shadow.span();
-            shadow.refresh(list, start, len);
+            let len = match &self.reserved {
+                Some(r) if r.copy == n => r.committed,
+                _ => len,
+            };
+            if len > 0 {
+                shadow.refresh(list, start, len);
+            }
         }
     }
 
@@ -1155,7 +1413,7 @@ pub(crate) fn ready(
     // written over by the arena's first upload: in frames that stream much in
     // half of them, run light-8).
     let first_read = list.first_use(READ);
-    if list.first_use(usize::MAX - (6 << 33) - m.copies.len()) {
+    if list.first_use(usize::MAX - (6 << 33) - (m.copies.len() + m.arenas.len())) {
         m.bring_up(list);
     }
     if first_read {
