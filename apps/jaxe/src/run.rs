@@ -388,7 +388,11 @@ pub fn run(
     if execute {
         let size = image.info().size_of_image as usize;
         // SAFETY: the image stays mapped and nothing of it has run yet.
-        unsafe { jaxe_loader::resolution::apply_always(image.base(), size) };
+        unsafe {
+            jaxe_loader::resolution::apply_always(image.base(), size);
+            jaxe_loader::submit_merge::apply_asked(image.base(), size);
+            jaxe_loader::stream_limits::apply_asked(image.base(), size);
+        }
     }
     #[cfg(windows)]
     if execute && fsr.is_none() {

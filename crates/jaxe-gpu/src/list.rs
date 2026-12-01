@@ -20,6 +20,7 @@ use crate::resource::PAGEABLE_IIDS;
 
 #[cfg(windows)]
 pub(crate) mod thin;
+pub(crate) mod syncs;
 
 const ALLOCATOR_IIDS: [Iid; 4] = [
     guid(
@@ -1732,8 +1733,14 @@ extern "system" fn set_pipeline(this: This, pipeline: This) {
 extern "system" fn sync(this: This, flags: u32, control: u32, address: u64, size: u64) {
     #[cfg(windows)]
     {
-        with_state(this, |_, state| state.synced());
-        if let Some(list) = host_list(this) {
+        let plan = syncs::plan(flags, syncs::cache_only_enabled());
+        syncs::count(plan);
+        if matches!(plan, syncs::Plan::Arguments | syncs::Plan::Full) {
+            with_state(this, |_, state| state.synced());
+        }
+        if plan == syncs::Plan::Full
+            && let Some(list) = host_list(this)
+        {
             use windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_BARRIER;
             #[cfg(feature = "diagnostics")]
             {

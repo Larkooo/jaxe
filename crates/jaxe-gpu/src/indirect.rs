@@ -574,7 +574,8 @@ fn batch_clamp() -> Option<&'static Clamp> {
     static CLAMP: std::sync::OnceLock<Option<Clamp>> = std::sync::OnceLock::new();
     CLAMP
         .get_or_init(|| {
-            let made = host().ok_or_else(windows::core::Error::empty).and_then(|h| make_from(&h.device, batch::SOURCE));
+            let src = if batch::scan_on() { batch::SCAN_SOURCE } else { batch::SOURCE };
+            let made = host().ok_or_else(windows::core::Error::empty).and_then(|h| make_from(&h.device, src));
             match made {
                 Ok(c) => Some(c),
                 Err(e) => {
