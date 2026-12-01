@@ -118,21 +118,23 @@ $Base = [ordered]@{
     JAXE_WINDOWS_BAR_MB = 1024; JAXE_CARD_WINDOWS_MB = 2560
     JAXE_UP_QUEUE_KEEP_MB = 256
     JAXE_ECORE_OFFLOAD = 1
-    JAXE_LEGACY_MUL = 'data'
-    # Keep experimental VRAM/patch/detile overrides off by default until proven neutral-or-better
-    # on live 16 GB WDDM hardware (RX 7800 XT testing showed BVH_RESERVED + TITLE_CBV_ALIGN +
-    # BUFFERS_AHEAD + GPU_DETILE caused VRAM exhaustion, 3-6x larger buffer copies, and artifacts).
+    # Keep experimental VRAM/patch/detile/sync/clamp/shader overrides off by default until proven
+    # neutral-or-better with zero artifacts on live 16 GB WDDM hardware.
     JAXE_BUFFERS_AHEAD = 0
     JAXE_BVH_RESERVED = 0
     JAXE_VRAM_RESERVE = 0
     JAXE_GPU_DETILE = 0
+    JAXE_SYNC_CACHE_ONLY = 0
+    JAXE_CLAMP_SCAN = 0
+    JAXE_PRELUDE_POOL = 0
     JAXE_JOIN_BORROW = 0
     JAXE_JOIN_SEND = 0
     JAXE_INDIRECT_BATCH_WIDE = 0
     JAXE_TITLE_CBV_ALIGN = '0'
     JAXE_TITLE_RING_PAGES = 32
     JAXE_TITLE_PUMP_RETIRE = 0
-    JAXE_TITLE_STREAM_LIMITS = 0
+    JAXE_TITLE_STREAM_RING = 16
+    JAXE_TITLE_TEX_JOB_CAPS = 1
     JAXE_TITLE_SUBMIT_MERGE = 0
     JAXE_SKIP_PIPELINES = '240cb516c1af0bc3'
 }
