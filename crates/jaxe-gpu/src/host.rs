@@ -808,6 +808,7 @@ fn schedule_sweep_async() {
                 };
                 // SAFETY: sets only this background worker's priority.
                 unsafe { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL) };
+                crate::cores::keep_on_efficiency_cores("jaxe-sweep");
                 let Some((lock, cv)) = WAKE.get() else {
                     return;
                 };
@@ -850,13 +851,15 @@ fn sweep() {
     {
         return;
     }
+    crate::commit::sample();
     #[cfg(feature = "diagnostics")]
     crate::book::check();
     let mem = host().and_then(|h| h.video_memory());
     let shared_pressure = mem.is_some_and(|[_, _, s_budget, s_used]| {
         s_budget > 0 && u128::from(s_used) * 100 >= u128::from(s_budget) * 70
     });
-    let host_pressure = crate::residency::refresh() || shared_pressure;
+    let host_pressure = crate::residency::refresh() || shared_pressure || crate::commit::low();
+    let finished = FINISHED.load(Ordering::Relaxed);
     if host_pressure {
         // Not to zero: what in-flight lists use comes back next frame, and
         // making it anew was ~330 committed buffers a second for as long as
@@ -866,6 +869,8 @@ fn sweep() {
         trim_spare_chunks_to(if crate::residency::critical_commit() { 0 } else { WARM_SPARE });
         trim_upload_pool(upload_pool_budget());
         trim_preludes();
+        preludes::trim(finished);
+        upq::trim(5_000, 32 << 20);
         send::trim();
         card_steps::trim();
         crate::shadow::trim_snapshots();
@@ -873,7 +878,20 @@ fn sweep() {
         crate::list::thin::trim_backs(64);
     } else {
         trim_upload_pool(upload_pool_budget());
+        upq::trim(10_000, 64 << 20);
     }
+    crate::commit::valve(|| {
+        upq::trim(0, 0);
+        preludes::trim(finished);
+        let _ = crate::ahead::trim();
+        trim_spare_chunks_to(0);
+        trim_preludes_to(0);
+        send::trim();
+        card_steps::trim();
+        crate::shadow::trim_snapshots();
+        crate::list::trim_idle(32);
+        crate::list::thin::trim_backs(16);
+    });
     if let Some([_, _, s_budget, s_used]) = mem
         && s_budget > 0
     {
@@ -1074,6 +1092,7 @@ fn bury(finished: u64) {
                 };
                 // SAFETY: sets only this background worker's priority.
                 unsafe { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL) };
+                crate::cores::keep_on_efficiency_cores("jaxe-bury");
                 let Some((lock, cv)) = WAKE.get() else {
                     return;
                 };
@@ -4701,6 +4720,7 @@ mod panel;
 mod place;
 pub(crate) mod rec;
 mod send;
+mod preludes;
 mod upq;
 pub(crate) use send::{goes_as_words, words_under};
 #[cfg(feature = "diagnostics")]
@@ -7056,7 +7076,7 @@ impl Host {
             firsts.push(lists.len());
             if let Some(prelude) = {
                 let _p2_pr = crate::phase2_prof::span(crate::phase2_prof::t::SUB_PRELUDE);
-                list.prelude(&uploads)
+                list.prelude(this_submission, &uploads)
             } {
                 #[cfg(feature = "diagnostics")]
                 marks.push((lists.len(), crate::copystat::Timed::Prelude));
@@ -8291,7 +8311,11 @@ impl HostList {
     /// from the other, if a list submitted earlier left it behind. For
     /// title-written textures refreshed on this submission (`uploads`), it
     /// records `CopyTextureRegion` right before the list runs.
-    fn prelude(&self, uploads: &[(crate::texture::PreludeUpload, bool)]) -> Option<ID3D12CommandList> {
+    fn prelude(
+        &self,
+        submission: u64,
+        uploads: &[(crate::texture::PreludeUpload, bool)],
+    ) -> Option<ID3D12CommandList> {
         crate::phase2_prof::inc(crate::phase2_prof::c::PREL_CALLS);
         const COPY_DEST: u32 = 0x400;
         const COPY_SOURCE: u32 = 0x800;
@@ -8411,20 +8435,9 @@ impl HostList {
             return None;
         }
         crate::phase2_prof::inc(crate::phase2_prof::c::PREL_RECORDED);
-        let mut held = self.prelude.lock().unwrap_or_else(|e| e.into_inner());
-        if held.is_none() {
-            let _p2_pm = crate::phase2_prof::span(crate::phase2_prof::t::PREL_MAKE);
-            *held = take_prelude();
-        }
-        let record_into = |(allocator, list): &Prelude| -> windows::core::Result<()> {
-            // SAFETY: the prelude is not executing (every submission is waited
-            // for); the textures are live.
+        let record_commands = |list: &ID3D12GraphicsCommandList| -> windows::core::Result<()> {
+            // SAFETY: open command list; textures and barriers are valid.
             unsafe {
-                {
-                    let _p2_pr = crate::phase2_prof::span(crate::phase2_prof::t::PREL_RESET);
-                    allocator.Reset()?;
-                    list.Reset(allocator, None)?;
-                }
                 if let Some(h) = host() {
                     crate::phase2_prof::gpu_stamp_frame_begin(&h.device, &h.queue, list);
                 }
@@ -8449,6 +8462,49 @@ impl HostList {
                 let _p2_pc = crate::phase2_prof::span(crate::phase2_prof::t::PREL_CLOSE);
                 list.Close()
             }
+        };
+        if preludes::on()
+            && let Some(h) = host()
+        {
+            let finished = FINISHED.load(Ordering::Relaxed);
+            let taken = {
+                let _p2_pm = crate::phase2_prof::span(crate::phase2_prof::t::PREL_MAKE);
+                preludes::take(&h.device, submission, finished)
+            };
+            let (_, list) = match taken {
+                Ok(pair) => pair,
+                Err(e) if e.code() == windows::Win32::Foundation::E_OUTOFMEMORY => {
+                    crate::residency::allocation_error(&e);
+                    h.reclaim_for_oom();
+                    match preludes::take(&h.device, submission, finished) {
+                        Ok(pair) => pair,
+                        Err(err) => fail(format_args!("no pooled host list for a state prelude ({err})")),
+                    }
+                }
+                Err(e) => fail(format_args!("no pooled host list for a state prelude ({e})")),
+            };
+            if let Err(e) = record_commands(&list) {
+                fail(format_args!("a pooled host state prelude did not record ({e})"));
+            }
+            let out = list.cast().ok();
+            preludes::recorded(submission, list);
+            return out;
+        }
+        let mut held = self.prelude.lock().unwrap_or_else(|e| e.into_inner());
+        if held.is_none() {
+            let _p2_pm = crate::phase2_prof::span(crate::phase2_prof::t::PREL_MAKE);
+            *held = take_prelude();
+        }
+        let record_into = |(allocator, list): &Prelude| -> windows::core::Result<()> {
+            // SAFETY: the prelude is not executing; allocator and list are live.
+            unsafe {
+                {
+                    let _p2_pr = crate::phase2_prof::span(crate::phase2_prof::t::PREL_RESET);
+                    allocator.Reset()?;
+                    list.Reset(allocator, None)?;
+                }
+            }
+            record_commands(list)
         };
         let mut recorded = match held.as_ref() {
             Some(p) => record_into(p),
@@ -11952,7 +12008,44 @@ impl Host {
             );
             self.log_video_memory("right after that change");
         }
+        self.reserve_vram(&own);
         groups
+    }
+
+    /// Reserves a steady VRAM floor via `IDXGIAdapter3::SetVideoMemoryReservation`
+    /// (`JAXE_VRAM_RESERVE=0` disables) so Windows WDDM does not shrink our local
+    /// VRAM budget under background desktop apps and trigger 20-30x PCIe spills.
+    fn reserve_vram(&self, own: &DXGI_QUERY_VIDEO_MEMORY_INFO) {
+        static ON: OnceLock<bool> = OnceLock::new();
+        if !*ON.get_or_init(|| std::env::var_os("JAXE_VRAM_RESERVE").is_none_or(|v| v != "0")) {
+            return;
+        }
+        static RESERVED: AtomicU64 = AtomicU64::new(0);
+        let target = own
+            .AvailableForReservation
+            .min(own.Budget.saturating_mul(85) / 100);
+        if target < (256 << 20) {
+            return;
+        }
+        let prev = RESERVED.load(Ordering::Relaxed);
+        if prev != 0 && prev.abs_diff(target) < (256 << 20) {
+            return;
+        }
+        if let Some(adapter) = self.adapter.as_ref() {
+            // SAFETY: valid DXGIAdapter3 pointer and valid local segment group.
+            if unsafe {
+                adapter.SetVideoMemoryReservation(0, DXGI_MEMORY_SEGMENT_GROUP_LOCAL, target)
+            }
+            .is_ok()
+            {
+                RESERVED.store(target, Ordering::Relaxed);
+                tracing::info!(
+                    reserved_mb = target >> 20,
+                    budget_mb = own.Budget >> 20,
+                    "reserved local VRAM working set with WDDM (JAXE_VRAM_RESERVE=0: off)"
+                );
+            }
+        }
     }
 
     fn query_video_memory_groups(&self) -> [Option<DXGI_QUERY_VIDEO_MEMORY_INFO>; 2] {
