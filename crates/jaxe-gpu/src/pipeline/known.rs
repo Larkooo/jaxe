@@ -20,9 +20,11 @@
 
 use std::collections::{HashMap, HashSet};
 use std::ffi::CString;
-use std::io::{Read, Seek, SeekFrom, Write};
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
+use std::time::Instant;
 
 use windows::Win32::Graphics::Direct3D12::*;
 use windows::Win32::Graphics::Dxgi::Common::*;
@@ -62,6 +64,27 @@ struct Recorder {
 }
 
 static BOOK: OnceLock<Option<Recorder>> = OnceLock::new();
+static BOOT_EPOCH: OnceLock<Instant> = OnceLock::new();
+static NOTED_TOTAL: AtomicU64 = AtomicU64::new(0);
+static LAST_NOTED_MS: AtomicU64 = AtomicU64::new(0);
+
+/// Number of pipelines noted in this process since boot (including duplicates
+/// already present in `known-pipelines.bin`). Used by boot-settle preloading.
+pub fn noted_count() -> u64 {
+    NOTED_TOTAL.load(Ordering::Relaxed)
+}
+
+/// Milliseconds elapsed since the last pipeline creation was noted, or `None`
+/// if no pipeline has been noted yet.
+pub fn last_noted_ms_ago() -> Option<u64> {
+    let last = LAST_NOTED_MS.load(Ordering::Relaxed);
+    if last == 0 {
+        return None;
+    }
+    let epoch = BOOT_EPOCH.get()?;
+    let now = (epoch.elapsed().as_millis() as u64).max(1);
+    Some(now.saturating_sub(last))
+}
 
 fn book() -> Option<&'static Recorder> {
     BOOK.get_or_init(|| {
@@ -97,6 +120,9 @@ pub(super) fn note(id: [u8; 16], shaders: &[Arc<Shader>], graphics: Option<&Grap
     if shaders.is_empty() {
         return;
     }
+    let epoch = BOOT_EPOCH.get_or_init(Instant::now);
+    NOTED_TOTAL.fetch_add(1, Ordering::Relaxed);
+    LAST_NOTED_MS.store((epoch.elapsed().as_millis() as u64).max(1), Ordering::Relaxed);
     let Some(recorder) = book() else { return };
     {
         let mut book = recorder.book.lock().unwrap_or_else(|e| e.into_inner());
@@ -251,9 +277,10 @@ pub fn keys(dir: &Path) -> Vec<String> {
 }
 
 /// What a driver's cached pipelines depend on besides the title's: the
-/// translator with its settings, and the driver.
+/// translator with its settings, the warm cache layout, and the driver.
 pub fn fingerprint() -> String {
     let mut h = blake3::Hasher::new();
+    h.update(b"jaxe-warm-v2");
     h.update(&crate::shader_cache::translation());
     if let Some(host) = crate::host::host() {
         h.update(&host.driver().to_le_bytes());
@@ -327,14 +354,81 @@ pub fn use_translations(dir: PathBuf) {
     crate::shader_cache::use_shader_cache(dir);
 }
 
-/// Makes the host pipelines of those of `which` (numbers in the file) and
-/// lets each go again: the driver's cache on disk keeps them. `each` is told
-/// the number before, and what came of it after: milliseconds and whether
-/// there is one.
-pub fn make(dir: &Path, which: &[usize], mut each: impl FnMut(usize, Option<(f64, bool)>)) {
+/// AMD's `amdxc64.dll` keeps its disk cache of compiled pipelines in exactly
+/// 10 `.parc` parts per executable name (`%LOCALAPPDATA%\AMD\DxcCache`).
+/// Processes #11+ get an ephemeral cache that no subsequent game run reads.
+pub const DRIVER_CACHE_PARTS: usize = 10;
+
+/// How many other processes of this executable (by file name) are running now,
+/// each holding one of the driver's cache parts ([`DRIVER_CACHE_PARTS`]).
+pub fn others_of_this_executable() -> usize {
+    use windows_sys::Win32::Foundation::{CloseHandle, INVALID_HANDLE_VALUE};
+    use windows_sys::Win32::System::Diagnostics::ToolHelp::{
+        CreateToolhelp32Snapshot, PROCESSENTRY32W, Process32FirstW, Process32NextW,
+        TH32CS_SNAPPROCESS,
+    };
+    let Some(name) = std::env::current_exe()
+        .ok()
+        .and_then(|p| p.file_name().map(|n| n.to_string_lossy().to_lowercase()))
+    else {
+        return 0;
+    };
+    let me = std::process::id();
+    let mut count = 0;
+    // SAFETY: snapshot closed before return; dwSize matches PROCESSENTRY32W.
+    unsafe {
+        let snapshot = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+        if snapshot == INVALID_HANDLE_VALUE {
+            return 0;
+        }
+        let mut entry: PROCESSENTRY32W = std::mem::zeroed();
+        entry.dwSize = size_of::<PROCESSENTRY32W>() as u32;
+        let mut more = Process32FirstW(snapshot, &mut entry) != 0;
+        while more {
+            let len = entry
+                .szExeFile
+                .iter()
+                .position(|&c| c == 0)
+                .unwrap_or(entry.szExeFile.len());
+            let exe = String::from_utf16_lossy(&entry.szExeFile[..len]).to_lowercase();
+            if exe == name && entry.th32ProcessID != me {
+                count += 1;
+            }
+            more = Process32NextW(snapshot, &mut entry) != 0;
+        }
+        CloseHandle(snapshot);
+    }
+    count
+}
+
+/// Makes the host pipelines of those of `which` (numbers in the file) on
+/// `threads` threads and lets each go again: the driver's cache on disk
+/// keeps them, and `static-samplers.txt` in `dir` is primed so static sampler
+/// indices match live runs.
+///
+/// Returns pipeline indices the host refused while other pipelines remained
+/// (transient OOM / device-removed in a busy compiler process) so the caller
+/// can retry them solo in a fresh worker process.
+pub fn make(
+    dir: &Path,
+    which: &[usize],
+    threads: usize,
+    each: impl FnMut(usize, Option<(f64, bool)>) + Send,
+) -> Vec<usize> {
+    use std::os::windows::fs::FileExt;
+    use std::sync::atomic::{AtomicBool, AtomicUsize};
+
+    // Ensure static samplers in warm workers use the exact same `static-samplers.txt`
+    // order as live runs without enabling `ID3D12PipelineLibrary` saves.
+    super::sampler_order::use_folder(dir.to_path_buf());
+
     let mut places = HashMap::new();
-    walk_shaders(dir, |stage, hash, at, len| { let _ = places.insert(hash, (stage, at, len)); });
-    let Ok(mut file) = std::fs::File::open(dir.join(SHADERS)) else { return };
+    walk_shaders(dir, |stage, hash, at, len| {
+        let _ = places.insert(hash, (stage, at, len));
+    });
+    let Ok(file) = std::fs::File::open(dir.join(SHADERS)) else {
+        return Vec::new();
+    };
     let wanted: HashSet<usize> = which.iter().copied().collect();
     let mut entries = HashMap::new();
     walk_pipelines(dir, |n, bytes| {
@@ -342,28 +436,86 @@ pub fn make(dir: &Path, which: &[usize], mut each: impl FnMut(usize, Option<(f64
             entries.insert(n, bytes.to_vec());
         }
     });
-    let mut read = |hash: &[u8; 32]| {
+
+    // Shaders shared across pipelines in this batch are read & translated once.
+    let shaders: Mutex<HashMap<[u8; 32], Arc<Shader>>> = Mutex::new(HashMap::new());
+    let shader = |stage: &'static str, hash: &[u8; 32]| -> Option<Arc<Shader>> {
+        if let Some(s) = shaders
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(hash)
+        {
+            return Some(s.clone());
+        }
         let &(_, at, len) = places.get(hash)?;
         let mut bytes = vec![0; len as usize];
-        file.seek(SeekFrom::Start(at)).ok()?;
-        file.read_exact(&mut bytes).ok()?;
-        Some(bytes)
+        let mut done = 0;
+        while done < bytes.len() {
+            match file.seek_read(&mut bytes[done..], at + done as u64) {
+                Ok(0) | Err(_) => return None,
+                Ok(n) => done += n,
+            }
+        }
+        let s = super::shader(stage, &bytes);
+        shaders
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(*hash, s.clone());
+        Some(s)
     };
-    for n in which {
-        let Some(entry) = entries.get(n) else { continue };
-        each(*n, None);
-        let began = std::time::Instant::now();
-        let made = parse(entry, &mut read)
-            .and_then(|(shaders, g)| HostPipeline::new(&shaders, g.as_deref()))
-            .is_some();
-        each(*n, Some((began.elapsed().as_secs_f64() * 1e3, made)));
+
+    let each = Mutex::new(each);
+    let tell = |n: usize, came: Option<(f64, bool)>| {
+        (each.lock().unwrap_or_else(|e| e.into_inner()))(n, came);
+    };
+    let next = AtomicUsize::new(0);
+    let stop = AtomicBool::new(false);
+    let refused = Mutex::new(Vec::new());
+
+    let work = |one: bool| {
+        while !stop.load(Ordering::Relaxed) {
+            let at = next.fetch_add(1, Ordering::Relaxed);
+            let Some(&n) = which.get(at) else { return };
+            let Some(entry) = entries.get(&n) else { continue };
+            tell(n, None);
+            let began = Instant::now();
+            let parsed = parse(entry, &shader);
+            let made = parsed
+                .as_ref()
+                .and_then(|(shaders, g)| HostPipeline::new(shaders, g.as_deref()))
+                .is_some();
+            if !made && parsed.is_some() && (at + 1 < which.len() || threads > 1) {
+                stop.store(true, Ordering::Relaxed);
+                refused.lock().unwrap_or_else(|e| e.into_inner()).push(n);
+                return;
+            }
+            tell(n, Some((began.elapsed().as_secs_f64() * 1e3, made)));
+            if one {
+                return;
+            }
+        }
+    };
+
+    let threads = threads.clamp(1, which.len().max(1));
+    if threads == 1 {
+        work(false);
+    } else {
+        // Compile the first pipeline solo so the driver opens its cache cleanly
+        // without blocking all sibling threads behind the initial open.
+        work(true);
+        std::thread::scope(|s| {
+            for _ in 0..threads {
+                s.spawn(|| work(false));
+            }
+        });
     }
+    refused.into_inner().unwrap_or_else(|e| e.into_inner())
 }
 
 #[allow(clippy::type_complexity)]
 fn parse(
     entry: &[u8],
-    read: &mut impl FnMut(&[u8; 32]) -> Option<Vec<u8>>,
+    shader: &impl Fn(&'static str, &[u8; 32]) -> Option<Arc<Shader>>,
 ) -> Option<(Vec<Arc<Shader>>, Option<Box<GraphicsState>>)> {
     let mut rest = entry.get(16..)?;
     let (&count, after) = rest.split_first()?;
@@ -374,7 +526,7 @@ fn parse(
         rest = after;
         let mut hash = [0; 32];
         hash.copy_from_slice(&head[1..]);
-        shaders.push(super::shader(STAGES.get(usize::from(head[0]))?, &read(&hash)?));
+        shaders.push(shader(STAGES.get(usize::from(head[0]))?, &hash)?);
     }
     let (&graphics, rest) = rest.split_first()?;
     let g = match graphics {

@@ -265,7 +265,7 @@ pub(crate) fn translate_linked(
             ),
         }
     };
-    let result = match jaxe_shader::emit::translate_linked(
+    let result = match crate::shader_cache::host_linked(
         &ms.container,
         ps.map(|p| p.container.as_slice()),
     ) {

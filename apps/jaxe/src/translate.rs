@@ -416,7 +416,8 @@ pub fn run(
 /// Every shader found into the cache runs translate from.
 pub fn precompile(paths: Vec<PathBuf>, jobs: Option<usize>, list: Option<PathBuf>) -> Result<()> {
     let cfg = jaxe_core::Config::load()?;
-    jaxe_hle::modules::d3d12x::use_shader_cache(cfg.cache_subdir("shaders")?);
+    let shaders_dir = cfg.cache_subdir("shaders")?;
+    jaxe_hle::modules::d3d12x::use_shader_cache(shaders_dir.clone());
     let paths = crate::default_paths(paths)?;
     let threads = worker_threads(jobs);
     let started = std::time::Instant::now();
@@ -469,9 +470,13 @@ pub fn precompile(paths: Vec<PathBuf>, jobs: Option<usize>, list: Option<PathBuf
 ") + "
 ")?;
     }
+    let total_done = done.load(Ordering::Relaxed);
+    let key = jaxe_hle::modules::d3d12x::translation_key();
+    if !key.is_empty() && total_done > 0 {
+        let _ = std::fs::write(shaders_dir.join("last-build.txt"), format!("{key} {total_done}\n"));
+    }
     println!(
-        "{} shaders in the cache, {} do not translate, {:.0} s",
-        done.load(Ordering::Relaxed),
+        "{total_done} shaders in the cache, {} do not translate, {:.0} s",
         failed.values().map(|f| f.0).sum::<usize>(),
         started.elapsed().as_secs_f64()
     );

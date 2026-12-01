@@ -130,7 +130,7 @@ enum Command {
     /// for this invocation.
     #[cfg(windows)]
     Warm {
-        /// Processes at once (default: two thirds of the logical cores).
+        /// Total concurrent compilations (split across at most 8 processes to fit AMD's 10-part driver cache).
         #[arg(long, value_parser = parse_jobs)]
         jobs: Option<usize>,
         /// At most this many pipelines.
@@ -142,9 +142,18 @@ enum Command {
         /// Only the pipelines earlier runs drew with.
         #[arg(long)]
         used: bool,
+        /// Report cache/warm freshness on one machine-readable line and exit.
+        #[arg(long)]
+        check: bool,
+        /// Emit machine-readable PROGRESS lines for launcher UIs.
+        #[arg(long)]
+        progress: bool,
         /// (What the processes it starts are given.)
         #[arg(long, hide = true)]
         these: Option<String>,
+        /// (Threads inside a worker child process.)
+        #[arg(long, hide = true, default_value_t = 1)]
+        threads: usize,
     },
     /// Prepare, map and bind a title executable; with --execute, run it.
     Run {
@@ -161,6 +170,11 @@ enum Command {
         /// The console model the title sees (device type, memory).
         #[arg(long, value_enum, default_value_t = Console::SeriesX)]
         console: Console,
+        /// Capture the title's boot pipeline registrations into `known-pipelines.bin`
+        /// and exit cleanly once registration settles so `jaxe warm` can precompile
+        /// everything before first-time gameplay.
+        #[arg(long)]
+        preload_only: bool,
         /// Arguments for the title, after `--` (it reads the whole command
         /// line; a title that relaunches itself passes some).
         #[arg(last = true)]
@@ -259,17 +273,27 @@ fn main() -> Result<()> {
         }
         Command::Shaders { paths, jobs, list } => translate::precompile(paths, jobs, list),
         #[cfg(windows)]
-        Command::Warm { jobs, limit, again, used, these } => warm::run(jobs, limit, again, used, these),
+        Command::Warm {
+            jobs,
+            limit,
+            again,
+            used,
+            check,
+            progress,
+            these,
+            threads,
+        } => warm::run(jobs, limit, again, used, these, threads, check, progress),
         Command::Run {
             exe,
             unimplemented,
             strict,
             execute,
             console,
+            preload_only,
             title_args,
         } => {
             jaxe_hle::runtime::set_title_args(title_args);
-            run::run(&exe, unimplemented, strict, execute, console)
+            run::run(&exe, unimplemented, strict, execute, console, preload_only)
         }
         #[cfg(all(windows, feature = "diagnostics"))]
         Command::Replay(options) => replay::run(options),

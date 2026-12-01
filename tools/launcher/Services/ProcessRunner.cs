@@ -58,7 +58,7 @@ public static class ProcessRunner
         var psi = new ProcessStartInfo
         {
             FileName = Path.Combine(rootDir, "jaxe.exe"),
-            Arguments = "warm --used --jobs 6",
+            Arguments = "warm --used --progress",
             WorkingDirectory = rootDir,
             UseShellExecute = false,
             RedirectStandardOutput = true,
