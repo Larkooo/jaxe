@@ -1,0 +1,365 @@
+<Window x:Class="JaxeLauncher.MainWindow"
+        xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+        xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+        Title="jaxe Launcher"
+        Width="980" Height="680" MinWidth="820" MinHeight="580"
+        WindowStartupLocation="CenterScreen"
+        Background="{StaticResource BgWindow}">
+    <Grid>
+        <Grid.ColumnDefinitions>
+            <ColumnDefinition Width="204"/>
+            <ColumnDefinition Width="*"/>
+        </Grid.ColumnDefinitions>
+
+        <!-- Left Navigation Rail -->
+        <Border Grid.Column="0" Background="{StaticResource BgSurface}" BorderBrush="{StaticResource BorderBrush}" BorderThickness="0,0,1,0">
+            <DockPanel Margin="16">
+                <!-- Brand Header + Minimalist Vector Butterfly Mark -->
+                <StackPanel DockPanel.Dock="Top" Margin="0,0,0,24">
+                    <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
+                        <Viewbox Width="24" Height="24" Margin="0,0,10,0">
+                            <Canvas Width="24" Height="24">
+                                <Path Fill="#2E86DE" Data="M12,12 C9,6 3,3 2,8 C1,12 5,15 11,13 Z"/>
+                                <Path Fill="#2E86DE" Data="M12,12 C15,6 21,3 22,8 C23,12 19,15 13,13 Z"/>
+                                <Path Fill="#85C1E9" Data="M12,13 C8,14 4,17 6,20 C8,22 11,19 12,15 Z"/>
+                                <Path Fill="#85C1E9" Data="M12,13 C16,14 20,17 18,20 C16,22 13,19 12,15 Z"/>
+                                <Rectangle Canvas.Left="11.3" Canvas.Top="7" Width="1.4" Height="11" RadiusX="0.7" RadiusY="0.7" Fill="#EDF1F7"/>
+                            </Canvas>
+                        </Viewbox>
+                        <StackPanel>
+                            <TextBlock Text="jaxe" FontSize="15" FontWeight="Bold"/>
+                            <TextBlock Text="Launcher v1" FontSize="11" Foreground="{StaticResource TextMuted}"/>
+                        </StackPanel>
+                    </StackPanel>
+
+                    <!-- Prominent Wave Badge -->
+                    <Border x:Name="BadgeWave" Background="{StaticResource BgControl}" BorderBrush="{StaticResource Accent}"
+                            BorderThickness="1" CornerRadius="4" Padding="10,6" Margin="0,14,0,0">
+                        <StackPanel>
+                            <TextBlock x:Name="TxtWaveBadge" Text="Wave —" FontSize="14" FontWeight="SemiBold" Foreground="{StaticResource TextPrimary}"/>
+                            <TextBlock x:Name="TxtWaveSub" Text="Checking SHA-256..." FontSize="11" Foreground="{StaticResource TextMuted}"/>
+                        </StackPanel>
+                    </Border>
+                </StackPanel>
+
+                <!-- Bottom Quick Action -->
+                <StackPanel DockPanel.Dock="Bottom">
+                    <Button Content="First-Run Setup..." Style="{StaticResource SecondaryButton}" Margin="0,0,0,8" Click="BtnOpenWizard_Click"/>
+                    <Button Content="Report a Bug" Style="{StaticResource SecondaryButton}" Click="BtnReportBug_Click"/>
+                </StackPanel>
+
+                <!-- Nav Items -->
+                <StackPanel>
+                    <Button x:Name="NavHome" Content="Home" Style="{StaticResource NavButton}" Margin="0,0,0,4" Click="Nav_Click" Tag="Home"/>
+                    <Button x:Name="NavSettings" Content="Settings &amp; Customizer" Style="{StaticResource NavButton}" Margin="0,0,0,4" Click="Nav_Click" Tag="Settings"/>
+                    <Button x:Name="NavTools" Content="Tools" Style="{StaticResource NavButton}" Margin="0,0,0,4" Click="Nav_Click" Tag="Tools"/>
+                    <Button x:Name="NavAbout" Content="About &amp; Wave" Style="{StaticResource NavButton}" Click="Nav_Click" Tag="About"/>
+                </StackPanel>
+            </DockPanel>
+        </Border>
+
+        <!-- Right Main Content Area -->
+        <Grid Grid.Column="1" Margin="24">
+            <!-- VIEW 1: HOME -->
+            <ScrollViewer x:Name="ViewHome" VerticalScrollBarVisibility="Auto">
+                <StackPanel>
+                    <TextBlock Text="Play" FontSize="22" FontWeight="SemiBold" Margin="0,0,0,4"/>
+                    <TextBlock Text="Always launch from here — never run the game executable directly. Reference (RX 9060 XT + 7800X3D): ~31 FPS native, 62-63 FPS with frame generation."
+                               Foreground="{StaticResource TextMuted}" TextWrapping="Wrap" Margin="0,0,0,16"/>
+
+                    <!-- Hardware / Preflight Banner -->
+                    <Border x:Name="CardHwBanner" Style="{StaticResource CardBorder}" Margin="0,0,0,16">
+                        <DockPanel>
+                            <Button x:Name="BtnHwExternal" DockPanel.Dock="Right" Content="Open NVIDIA fork"
+                                    Style="{StaticResource SecondaryButton}" Visibility="Collapsed" VerticalAlignment="Center"
+                                    Margin="12,0,0,0" Click="BtnHwExternal_Click"/>
+                            <StackPanel>
+                                <TextBlock x:Name="TxtHwBannerHead" FontWeight="SemiBold" FontSize="14" TextWrapping="Wrap"/>
+                                <TextBlock x:Name="TxtHwBannerDetail" Foreground="{StaticResource TextMuted}" TextWrapping="Wrap" Margin="0,4,0,0"/>
+                            </StackPanel>
+                        </DockPanel>
+                    </Border>
+
+                    <!-- Target Executable -->
+                    <Border Style="{StaticResource CardBorder}" Margin="0,0,0,16">
+                        <StackPanel>
+                            <TextBlock Text="Target Console Executable (config.bat)" FontWeight="SemiBold" Margin="0,0,0,6"/>
+                            <Grid>
+                                <Grid.ColumnDefinitions>
+                                    <ColumnDefinition Width="*"/>
+                                    <ColumnDefinition Width="Auto"/>
+                                </Grid.ColumnDefinitions>
+                                <TextBox x:Name="TxtHomeGameExe" Grid.Column="0" FontFamily="Consolas" Margin="0,0,8,0"
+                                         TextChanged="TxtHomeGameExe_TextChanged"/>
+                                <Button Grid.Column="1" Content="Browse..." Style="{StaticResource SecondaryButton}" Click="BtnHomeBrowse_Click"/>
+                            </Grid>
+                            <TextBlock x:Name="TxtHomeExeStatus" Margin="0,6,0,0" FontSize="12" TextWrapping="Wrap"/>
+                        </StackPanel>
+                    </Border>
+
+                    <!-- Profile + Toggles -->
+                    <Border Style="{StaticResource CardBorder}" Margin="0,0,0,16">
+                        <StackPanel>
+                            <TextBlock Text="Performance Profile" FontWeight="SemiBold" Margin="0,0,0,6"/>
+                            <ComboBox x:Name="CmbProfile" SelectionChanged="CmbProfile_SelectionChanged"/>
+                            <TextBlock x:Name="TxtProfileBlurb" Foreground="{StaticResource TextMuted}" FontSize="12" TextWrapping="Wrap" Margin="0,6,0,14"/>
+
+                            <CheckBox x:Name="ChkFrameGen" Content="Enable AMD FidelityFX Frame Generation (HUDLess 2x)"
+                                      Checked="PrefsControl_Changed" Unchecked="PrefsControl_Changed"/>
+                            <TextBlock Text="Doubles displayed frames only. Native FPS is unchanged. Uncheck for pure native benchmarking or 8 GB VRAM troubleshooting."
+                                       Foreground="{StaticResource TextMuted}" FontSize="11.5" TextWrapping="Wrap" Margin="22,2,0,12"/>
+
+                            <CheckBox x:Name="ChkSkipIntro" Content="Skip startup intro videos (JAXE_SKIP_INTRO=1)"
+                                      Checked="PrefsControl_Changed" Unchecked="PrefsControl_Changed"/>
+                            <TextBlock Text="Fast-forwards startup Bink clips to their last frame before 3D gameplay starts. Leaves in-game cutscenes and videos untouched."
+                                       Foreground="{StaticResource TextMuted}" FontSize="11.5" TextWrapping="Wrap" Margin="22,2,0,12"/>
+
+                            <CheckBox x:Name="ChkShowConsole" Content="Show runtime console window while playing" IsChecked="True"/>
+                        </StackPanel>
+                    </Border>
+
+                    <!-- Launch Action Row -->
+                    <Border Style="{StaticResource CardBorder}">
+                        <StackPanel>
+                            <Grid>
+                                <Grid.ColumnDefinitions>
+                                    <ColumnDefinition Width="Auto"/>
+                                    <ColumnDefinition Width="Auto"/>
+                                    <ColumnDefinition Width="*"/>
+                                    <ColumnDefinition Width="Auto"/>
+                                </Grid.ColumnDefinitions>
+                                <Button x:Name="BtnLaunch" Grid.Column="0" Content="Launch" Style="{StaticResource PrimaryButton}"
+                                        MinWidth="148" Height="40" FontSize="15" Click="BtnLaunch_Click"/>
+                                <Button Grid.Column="1" Content="Warm Shaders" Style="{StaticResource SecondaryButton}"
+                                        Height="40" Margin="10,0,0,0" Click="BtnQuickWarm_Click"/>
+                                <TextBlock x:Name="TxtLaunchStatus" Grid.Column="2" VerticalAlignment="Center" Margin="16,0,12,0"
+                                           Foreground="{StaticResource TextMuted}" TextWrapping="Wrap" Text="Ready"/>
+                                <Button Grid.Column="3" Content="Open Logs" Style="{StaticResource SecondaryButton}"
+                                        Height="40" Click="BtnOpenLogs_Click"/>
+                            </Grid>
+                            <TextBlock Text="Controls: F2 or ~ toggles mouse-look | F3 toggles the native/FG performance HUD. On first run or new shaders, wait until the top-center shader banner finishes."
+                                       Foreground="{StaticResource TextMuted}" FontSize="11.5" TextWrapping="Wrap" Margin="0,10,0,0"/>
+                        </StackPanel>
+                    </Border>
+                </StackPanel>
+            </ScrollViewer>
+
+            <!-- VIEW 2: SETTINGS / CUSTOMIZER -->
+            <Grid x:Name="ViewSettings" Visibility="Collapsed">
+                <Grid.RowDefinitions>
+                    <RowDefinition Height="Auto"/>
+                    <RowDefinition Height="*"/>
+                    <RowDefinition Height="Auto"/>
+                </Grid.RowDefinitions>
+
+                <StackPanel Grid.Row="0" Margin="0,0,0,12">
+                    <TextBlock Text="Settings &amp; Customizer" FontSize="22" FontWeight="SemiBold"/>
+                    <TextBlock Text="Hover or click any setting to read what it does. Hard safety invariants (JAXE_COMPUTE_WAIT_MS=5000, JAXE_SCALAR_SPLITS=0, RDNA4 skip shield) stay protected."
+                               Foreground="{StaticResource TextMuted}" TextWrapping="Wrap" Margin="0,4,0,0"/>
+                </StackPanel>
+
+                <Grid Grid.Row="1">
+                    <Grid.ColumnDefinitions>
+                        <ColumnDefinition Width="1.25*"/>
+                        <ColumnDefinition Width="16"/>
+                        <ColumnDefinition Width="0.95*"/>
+                    </Grid.ColumnDefinitions>
+
+                    <ScrollViewer Grid.Column="0" VerticalScrollBarVisibility="Auto">
+                        <Border Style="{StaticResource CardBorder}">
+                            <StackPanel>
+                                <CheckBox x:Name="ChkCustomEnable" Content="Apply custom overrides below on top of selected profile"
+                                          FontWeight="SemiBold" Margin="0,0,0,12" Checked="Custom_Changed" Unchecked="Custom_Changed"/>
+
+                                <TextBlock Text="Display &amp; Overlay" FontWeight="SemiBold" Foreground="{StaticResource Accent}" Margin="0,4,0,8"/>
+                                <CheckBox x:Name="ChkCustVsync" Content="VSync (JAXE_VSYNC)" Tag="JAXE_VSYNC" Margin="0,0,0,6" MouseEnter="Setting_Hover" GotFocus="Setting_Hover"/>
+                                <CheckBox x:Name="ChkCustTearing" Content="Allow Tearing (JAXE_ALLOW_TEARING)" IsChecked="True" Tag="JAXE_ALLOW_TEARING" Margin="0,0,0,6" MouseEnter="Setting_Hover" GotFocus="Setting_Hover"/>
+                                <CheckBox x:Name="ChkCustHudless" Content="HUD-less Frame Generation (JAXE_FRAMEGEN_HUDLESS)" IsChecked="True" Tag="JAXE_FRAMEGEN_HUDLESS" Margin="0,0,0,6" MouseEnter="Setting_Hover" GotFocus="Setting_Hover"/>
+                                <CheckBox x:Name="ChkCustOverlay" Content="Show F3 Overlay on start (JAXE_PANEL)" IsChecked="True" Tag="JAXE_PANEL" Margin="0,0,0,8" MouseEnter="Setting_Hover" GotFocus="Setting_Hover"/>
+
+                                <Grid Margin="0,0,0,10">
+                                    <Grid.ColumnDefinitions><ColumnDefinition Width="210"/><ColumnDefinition Width="*"/></Grid.ColumnDefinitions>
+                                    <TextBlock Text="Overlay Corner" VerticalAlignment="Center"/>
+                                    <ComboBox x:Name="CmbCustCorner" Grid.Column="1" SelectedIndex="0" Tag="JAXE_PANEL_POS" MouseEnter="Setting_Hover" GotFocus="Setting_Hover">
+                                        <ComboBoxItem Content="top-right"/><ComboBoxItem Content="top-left"/>
+                                        <ComboBoxItem Content="bottom-right"/><ComboBoxItem Content="bottom-left"/>
+                                    </ComboBox>
+                                </Grid>
+
+                                <TextBlock Text="Memory &amp; CPU" FontWeight="SemiBold" Foreground="{StaticResource Accent}" Margin="0,8,0,8"/>
+                                <Grid Margin="0,0,0,8">
+                                    <Grid.ColumnDefinitions><ColumnDefinition Width="210"/><ColumnDefinition Width="*"/></Grid.ColumnDefinitions>
+                                    <TextBlock Text="File-Physical Memory (NVMe)" VerticalAlignment="Center"/>
+                                    <ComboBox x:Name="CmbCustFilePhys" Grid.Column="1" SelectedIndex="0" Tag="JAXE_FILE_PHYSICAL" MouseEnter="Setting_Hover" GotFocus="Setting_Hover">
+                                        <ComboBoxItem Content="auto"/><ComboBoxItem Content="1"/><ComboBoxItem Content="0"/>
+                                    </ComboBox>
+                                </Grid>
+                                <Grid Margin="0,0,0,8">
+                                    <Grid.ColumnDefinitions><ColumnDefinition Width="210"/><ColumnDefinition Width="*"/></Grid.ColumnDefinitions>
+                                    <TextBlock Text="Pipeline Workers" VerticalAlignment="Center"/>
+                                    <ComboBox x:Name="CmbCustPipeWorkers" Grid.Column="1" SelectedIndex="1" Tag="JAXE_PIPELINE_WORKERS" MouseEnter="Setting_Hover" GotFocus="Setting_Hover">
+                                        <ComboBoxItem Content="2"/><ComboBoxItem Content="4"/><ComboBoxItem Content="6"/>
+                                    </ComboBox>
+                                </Grid>
+                                <Grid Margin="0,0,0,8">
+                                    <Grid.ColumnDefinitions><ColumnDefinition Width="210"/><ColumnDefinition Width="*"/></Grid.ColumnDefinitions>
+                                    <TextBlock Text="Thin Translation Threads" VerticalAlignment="Center"/>
+                                    <ComboBox x:Name="CmbCustThinThreads" Grid.Column="1" SelectedIndex="0" Tag="JAXE_THIN_THREADS" MouseEnter="Setting_Hover" GotFocus="Setting_Hover">
+                                        <ComboBoxItem Content="4"/><ComboBoxItem Content="6"/><ComboBoxItem Content="8"/>
+                                    </ComboBox>
+                                </Grid>
+                                <Grid Margin="0,0,0,8">
+                                    <Grid.ColumnDefinitions><ColumnDefinition Width="210"/><ColumnDefinition Width="*"/></Grid.ColumnDefinitions>
+                                    <TextBlock Text="Joined List Parts" VerticalAlignment="Center"/>
+                                    <ComboBox x:Name="CmbCustJoinParts" Grid.Column="1" SelectedIndex="2" Tag="JAXE_JOIN_PARTS" MouseEnter="Setting_Hover" GotFocus="Setting_Hover">
+                                        <ComboBoxItem Content="8"/><ComboBoxItem Content="12"/><ComboBoxItem Content="16"/>
+                                    </ComboBox>
+                                </Grid>
+                                <Grid Margin="0,0,0,8">
+                                    <Grid.ColumnDefinitions><ColumnDefinition Width="210"/><ColumnDefinition Width="*"/></Grid.ColumnDefinitions>
+                                    <TextBlock Text="Submit Frames Ahead" VerticalAlignment="Center"/>
+                                    <ComboBox x:Name="CmbCustSubmit" Grid.Column="1" SelectedIndex="1" Tag="JAXE_SUBMIT_FRAMES" MouseEnter="Setting_Hover" GotFocus="Setting_Hover">
+                                        <ComboBoxItem Content="1"/><ComboBoxItem Content="2"/>
+                                    </ComboBox>
+                                </Grid>
+
+                                <CheckBox x:Name="ChkCustHelperPrio" Content="Below-Normal Helper Priority" IsChecked="True" Tag="JAXE_HELPER_PRIORITY" Margin="0,0,0,6" MouseEnter="Setting_Hover" GotFocus="Setting_Hover"/>
+                                <CheckBox x:Name="ChkCustPortDesc" Content="Descriptor Write Hooks (Port #2)" IsChecked="True" Tag="JAXE_PORT_DESCRIPTORS" Margin="0,0,0,10" MouseEnter="Setting_Hover" GotFocus="Setting_Hover"/>
+
+                                <TextBlock Text="Experimental FPS Switches" FontWeight="SemiBold" Foreground="{StaticResource StatusWarn}" Margin="0,6,0,8"/>
+                                <CheckBox x:Name="ChkCustHeapRecheck" Content="Heap Recheck (uncheck = 0 for Wave 13 FPS)" IsChecked="True" Tag="JAXE_HEAP_RECHECK" Margin="0,0,0,6" MouseEnter="Setting_Hover" GotFocus="Setting_Hover"/>
+                                <CheckBox x:Name="ChkCustLaneCore" Content="Pin Presenting Lane Core (JAXE_LANE_CORE=1)" Tag="JAXE_LANE_CORE" Margin="0,0,0,8" MouseEnter="Setting_Hover" GotFocus="Setting_Hover"/>
+                                <Grid Margin="0,0,0,8">
+                                    <Grid.ColumnDefinitions><ColumnDefinition Width="210"/><ColumnDefinition Width="*"/></Grid.ColumnDefinitions>
+                                    <TextBlock Text="Pipeline Wait Budget (ms)" VerticalAlignment="Center"/>
+                                    <ComboBox x:Name="CmbCustPipeWait" Grid.Column="1" SelectedIndex="0" Tag="JAXE_PIPELINE_WAIT_MS" MouseEnter="Setting_Hover" GotFocus="Setting_Hover">
+                                        <ComboBoxItem Content="(default 500 ms)"/><ComboBoxItem Content="16"/>
+                                        <ComboBoxItem Content="24"/><ComboBoxItem Content="100"/>
+                                    </ComboBox>
+                                </Grid>
+                                <CheckBox x:Name="ChkCustCbv" Content="Experimental CBV Port (PORT_CBV=1 / PLACE=1 / SHADOW=2)" Tag="JAXE_PORT_CBV" MouseEnter="Setting_Hover" GotFocus="Setting_Hover"/>
+                            </StackPanel>
+                        </Border>
+                    </ScrollViewer>
+
+                    <!-- Live Description Panel -->
+                    <Border Grid.Column="2" Style="{StaticResource CardBorder}">
+                        <StackPanel>
+                            <TextBlock Text="SETTING DETAILS" FontSize="11" FontWeight="SemiBold" Foreground="{StaticResource Accent}"/>
+                            <TextBlock x:Name="TxtDescTitle" Text="Select or hover a setting" FontSize="16" FontWeight="SemiBold" Margin="0,6,0,4" TextWrapping="Wrap"/>
+                            <TextBlock x:Name="TxtDescKey" FontFamily="Consolas" FontSize="12" Foreground="{StaticResource TextMuted}" Margin="0,0,0,12"/>
+                            <TextBlock Text="What it does" FontWeight="SemiBold" Margin="0,0,0,4"/>
+                            <TextBlock x:Name="TxtDescSummary" Text="Move the pointer over any control on the left to inspect its exact behavior, default, and trade-offs."
+                                       Foreground="{StaticResource TextMuted}" TextWrapping="Wrap" Margin="0,0,0,12"/>
+                            <TextBlock Text="Performance &amp; stability impact" FontWeight="SemiBold" Margin="0,0,0,4"/>
+                            <TextBlock x:Name="TxtDescImpact" Text="No invented switches: every toggle maps directly to an active runtime environment variable."
+                                       Foreground="{StaticResource TextMuted}" TextWrapping="Wrap" Margin="0,0,0,12"/>
+                            <TextBlock x:Name="TxtDescDefault" FontFamily="Consolas" FontSize="12" Foreground="{StaticResource TextPrimary}"/>
+                        </StackPanel>
+                    </Border>
+                </Grid>
+
+                <StackPanel Grid.Row="2" Orientation="Horizontal" Margin="0,12,0,0">
+                    <Button Content="Save Preset JSON..." Style="{StaticResource SecondaryButton}" Margin="0,0,8,0" Click="BtnSaveJson_Click"/>
+                    <Button Content="Load Preset JSON..." Style="{StaticResource SecondaryButton}" Margin="0,0,8,0" Click="BtnLoadJson_Click"/>
+                    <Button Content="Export .bat..." Style="{StaticResource SecondaryButton}" Margin="0,0,8,0" Click="BtnExportBat_Click"/>
+                    <Button Content="Reset to Profile Defaults" Style="{StaticResource SecondaryButton}" Click="BtnResetCustom_Click"/>
+                </StackPanel>
+            </Grid>
+
+            <!-- VIEW 3: TOOLS -->
+            <ScrollViewer x:Name="ViewTools" Visibility="Collapsed" VerticalScrollBarVisibility="Auto">
+                <StackPanel>
+                    <TextBlock Text="Tools" FontSize="22" FontWeight="SemiBold" Margin="0,0,0,16"/>
+
+                    <!-- Warm Shaders -->
+                    <Border Style="{StaticResource CardBorder}" Margin="0,0,0,12">
+                        <StackPanel>
+                            <TextBlock Text="Warm Shaders (warm --used --jobs 6)" FontSize="15" FontWeight="SemiBold"/>
+                            <TextBlock Text="Pre-compiles recorded shaders across 6 workers so gameplay starts smoothly with full lighting. Close the game before running."
+                                       Foreground="{StaticResource TextMuted}" TextWrapping="Wrap" Margin="0,4,0,10"/>
+                            <StackPanel Orientation="Horizontal" Margin="0,0,0,8">
+                                <Button x:Name="BtnWarmStart" Content="Run Warm Shaders" Style="{StaticResource PrimaryButton}" Click="BtnWarmStart_Click"/>
+                                <Button x:Name="BtnWarmCancel" Content="Cancel" Style="{StaticResource SecondaryButton}" Margin="8,0,0,0" IsEnabled="False" Click="BtnWarmCancel_Click"/>
+                            </StackPanel>
+                            <TextBox x:Name="TxtWarmOutput" Height="130" IsReadOnly="True" FontFamily="Consolas" FontSize="11.5"
+                                     VerticalScrollBarVisibility="Auto" VerticalContentAlignment="Top" TextWrapping="Wrap"
+                                     Text="Idle. Click 'Run Warm Shaders' to pre-compile shaders."/>
+                        </StackPanel>
+                    </Border>
+
+                    <!-- Saves & Pagefile & Updates -->
+                    <Grid>
+                        <Grid.ColumnDefinitions>
+                            <ColumnDefinition Width="*"/>
+                            <ColumnDefinition Width="12"/>
+                            <ColumnDefinition Width="*"/>
+                        </Grid.ColumnDefinitions>
+
+                        <Border Grid.Column="0" Style="{StaticResource CardBorder}">
+                            <StackPanel>
+                                <TextBlock Text="Backup &amp; Restore Saves" FontSize="15" FontWeight="SemiBold"/>
+                                <TextBlock Text="Copies &lt;root&gt;\data to saves-backup\latest plus a timestamped snapshot."
+                                           Foreground="{StaticResource TextMuted}" TextWrapping="Wrap" Margin="0,4,0,10"/>
+                                <StackPanel Orientation="Horizontal">
+                                    <Button Content="Backup Saves" Style="{StaticResource SecondaryButton}" Margin="0,0,8,0" Click="BtnBackupSaves_Click"/>
+                                    <Button Content="Restore Latest" Style="{StaticResource SecondaryButton}" Click="BtnRestoreSaves_Click"/>
+                                </StackPanel>
+                                <TextBlock x:Name="TxtSavesStatus" Foreground="{StaticResource TextMuted}" FontSize="12" Margin="0,8,0,0" TextWrapping="Wrap"/>
+                            </StackPanel>
+                        </Border>
+
+                        <Border Grid.Column="2" Style="{StaticResource CardBorder}">
+                            <StackPanel>
+                                <TextBlock Text="16 GB RAM Pagefile Helper" FontSize="15" FontWeight="SemiBold"/>
+                                <TextBlock Text="Configures C:\pagefile.sys to 16-32 GB (requires Administrator UAC and a Windows reboot). Recommended on 16 GB RAM systems."
+                                           Foreground="{StaticResource TextMuted}" TextWrapping="Wrap" Margin="0,4,0,10"/>
+                                <Button Content="Configure Pagefile (Admin)..." Style="{StaticResource SecondaryButton}" HorizontalAlignment="Left" Click="BtnPagefile_Click"/>
+                            </StackPanel>
+                        </Border>
+                    </Grid>
+
+                    <Border Style="{StaticResource CardBorder}" Margin="0,12,0,0">
+                        <StackPanel>
+                            <TextBlock Text="Logs &amp; Wave Check" FontSize="15" FontWeight="SemiBold"/>
+                            <StackPanel Orientation="Horizontal" Margin="0,8,0,0">
+                                <Button Content="Open Logs Folder" Style="{StaticResource SecondaryButton}" Margin="0,0,8,0" Click="BtnOpenLogs_Click"/>
+                                <Button x:Name="BtnCheckWave" Content="Check for New Wave (GitHub)" Style="{StaticResource SecondaryButton}" Margin="0,0,8,0" Click="BtnCheckWave_Click"/>
+                                <Button Content="Open Repository" Style="{StaticResource SecondaryButton}" Click="BtnOpenRepo_Click"/>
+                            </StackPanel>
+                            <TextBlock x:Name="TxtWaveCheckStatus" Foreground="{StaticResource TextMuted}" FontSize="12" Margin="0,8,0,0" TextWrapping="Wrap"/>
+                        </StackPanel>
+                    </Border>
+                </StackPanel>
+            </ScrollViewer>
+
+            <!-- VIEW 4: ABOUT / WAVE -->
+            <ScrollViewer x:Name="ViewAbout" Visibility="Collapsed" VerticalScrollBarVisibility="Auto">
+                <StackPanel>
+                    <TextBlock Text="About &amp; Wave Verification" FontSize="22" FontWeight="SemiBold" Margin="0,0,0,16"/>
+                    <Border Style="{StaticResource CardBorder}" Margin="0,0,0,12">
+                        <StackPanel>
+                            <TextBlock Text="Runtime Identity" FontSize="15" FontWeight="SemiBold" Margin="0,0,0,8"/>
+                            <TextBlock x:Name="TxtAboutWave" FontFamily="Consolas" TextWrapping="Wrap"/>
+                        </StackPanel>
+                    </Border>
+                    <Border Style="{StaticResource CardBorder}" Margin="0,0,0,12">
+                        <StackPanel>
+                            <TextBlock Text="Detected Hardware" FontSize="15" FontWeight="SemiBold" Margin="0,0,0,8"/>
+                            <TextBlock x:Name="TxtAboutHw" FontFamily="Consolas" TextWrapping="Wrap"/>
+                        </StackPanel>
+                    </Border>
+                    <Border Style="{StaticResource CardBorder}">
+                        <StackPanel>
+                            <TextBlock Text="Native vs Frame-Generation FPS" FontSize="15" FontWeight="SemiBold" Margin="0,0,0,6"/>
+                            <TextBlock Text="Frame Generation doubles displayed frames only — native FPS is unchanged. Always report native FPS and FG FPS as two separate numbers. Reference bench (RX 9060 XT + Ryzen 7 7800X3D): ~31 FPS native, 62-63 FPS with frame generation."
+                                       Foreground="{StaticResource TextMuted}" TextWrapping="Wrap" Margin="0,0,0,10"/>
+                            <TextBlock Text="License: GPL-3.0-or-later | No telemetry | No bundled game files | github.com/upstream"
+                                       Foreground="{StaticResource TextMuted}" FontSize="12"/>
+                        </StackPanel>
+                    </Border>
+                </StackPanel>
+            </ScrollViewer>
+        </Grid>
+    </Grid>
+</Window>

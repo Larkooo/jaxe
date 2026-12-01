@@ -1,0 +1,76 @@
+<Window x:Class="JaxeLauncher.WizardWindow"
+        xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+        xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+        Title="jaxe — First-Run Setup"
+        Width="660" Height="520" MinWidth="600" MinHeight="480"
+        WindowStartupLocation="CenterOwner" ResizeMode="CanResize"
+        Background="{StaticResource BgWindow}">
+    <Grid Margin="24">
+        <Grid.RowDefinitions>
+            <RowDefinition Height="Auto"/>
+            <RowDefinition Height="*"/>
+            <RowDefinition Height="Auto"/>
+        </Grid.RowDefinitions>
+
+        <StackPanel Grid.Row="0" Margin="0,0,0,16">
+            <TextBlock Text="First-Run Setup" FontSize="20" FontWeight="SemiBold"/>
+            <TextBlock Text="Pick your unpacked console title executable once. Always start from this launcher — never run the title .exe directly."
+                       Foreground="{StaticResource TextMuted}" TextWrapping="Wrap" Margin="0,4,0,0"/>
+        </StackPanel>
+
+        <ScrollViewer Grid.Row="1" VerticalScrollBarVisibility="Auto">
+            <StackPanel>
+                <!-- Step 1: Runtime check -->
+                <Border Style="{StaticResource CardBorder}" Margin="0,0,0,12">
+                    <StackPanel>
+                        <TextBlock Text="1. Runtime folder check" FontWeight="SemiBold" Margin="0,0,0,4"/>
+                        <TextBlock x:Name="TxtRuntimeStatus" TextWrapping="Wrap" Foreground="{StaticResource TextMuted}"/>
+                    </StackPanel>
+                </Border>
+
+                <!-- Step 2: Hardware check -->
+                <Border Style="{StaticResource CardBorder}" Margin="0,0,0,12">
+                    <StackPanel>
+                        <TextBlock Text="2. Hardware check" FontWeight="SemiBold" Margin="0,0,0,4"/>
+                        <TextBlock x:Name="TxtHwHeadline" FontWeight="SemiBold" TextWrapping="Wrap"/>
+                        <TextBlock x:Name="TxtHwDetail" TextWrapping="Wrap" Foreground="{StaticResource TextMuted}" Margin="0,4,0,0"/>
+                        <Button x:Name="BtnExternalFork" Content="Open community NVIDIA fork" Style="{StaticResource SecondaryButton}"
+                                HorizontalAlignment="Left" Margin="0,8,0,0" Visibility="Collapsed" Click="BtnExternalFork_Click"/>
+                    </StackPanel>
+                </Border>
+
+                <!-- Step 3: Game executable -->
+                <Border Style="{StaticResource CardBorder}">
+                    <StackPanel>
+                        <TextBlock Text="3. Select unpacked console title executable" FontWeight="SemiBold" Margin="0,0,0,4"/>
+                        <TextBlock Text="Point to the .exe inside the full unpacked folder (must contain MicrosoftGame.config). Do not select jaxe.exe."
+                                   Foreground="{StaticResource TextMuted}" TextWrapping="Wrap" Margin="0,0,0,8"/>
+                        <Grid>
+                            <Grid.ColumnDefinitions>
+                                <ColumnDefinition Width="*"/>
+                                <ColumnDefinition Width="Auto"/>
+                            </Grid.ColumnDefinitions>
+                            <TextBox x:Name="TxtGameExe" Grid.Column="0" FontFamily="Consolas" Margin="0,0,8,0"
+                                     TextChanged="TxtGameExe_TextChanged"/>
+                            <Button Grid.Column="1" Content="Browse..." Style="{StaticResource SecondaryButton}" Click="BtnBrowse_Click"/>
+                        </Grid>
+                        <TextBlock x:Name="TxtGameValidation" TextWrapping="Wrap" Margin="0,8,0,0"/>
+                    </StackPanel>
+                </Border>
+            </StackPanel>
+        </ScrollViewer>
+
+        <Grid Grid.Row="2" Margin="0,16,0,0">
+            <Grid.ColumnDefinitions>
+                <ColumnDefinition Width="*"/>
+                <ColumnDefinition Width="Auto"/>
+                <ColumnDefinition Width="Auto"/>
+            </Grid.ColumnDefinitions>
+            <TextBlock Grid.Column="0" Text="Writes config.bat and launcher_prefs.bat in UTF-8 (no BOM)."
+                       Foreground="{StaticResource TextMuted}" VerticalAlignment="Center"/>
+            <Button Grid.Column="1" Content="Cancel" Style="{StaticResource SecondaryButton}" Margin="0,0,8,0" IsCancel="True"/>
+            <Button x:Name="BtnFinish" Grid.Column="2" Content="Save and Continue" Style="{StaticResource PrimaryButton}"
+                    IsEnabled="False" Click="BtnFinish_Click"/>
+        </Grid>
+    </Grid>
+</Window>

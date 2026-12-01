@@ -1,0 +1,133 @@
+<Window x:Class="JaxeLauncher.BugReportWindow"
+        xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+        xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+        Title="jaxe — Report a Bug (Offline Sanitized Export)"
+        Width="760" Height="640" MinWidth="680" MinHeight="560"
+        WindowStartupLocation="CenterOwner" ResizeMode="CanResize"
+        Background="{StaticResource BgWindow}">
+    <Grid Margin="20">
+        <Grid.RowDefinitions>
+            <RowDefinition Height="Auto"/>
+            <RowDefinition Height="*"/>
+            <RowDefinition Height="Auto"/>
+        </Grid.RowDefinitions>
+
+        <StackPanel Grid.Row="0" Margin="0,0,0,12">
+            <TextBlock Text="Report a Bug" FontSize="20" FontWeight="SemiBold"/>
+            <TextBlock Text="No silent telemetry, ever. Personal paths, usernames, PC name, IP addresses, emails, and tokens are stripped before preview. Nothing leaves your machine unless you save and share the zip yourself."
+                       Foreground="{StaticResource TextMuted}" TextWrapping="Wrap" Margin="0,4,0,0"/>
+        </StackPanel>
+
+        <!-- Step 1: Form -->
+        <ScrollViewer x:Name="PanelForm" Grid.Row="1" VerticalScrollBarVisibility="Auto">
+            <StackPanel>
+                <Border Style="{StaticResource CardBorder}" Margin="0,0,0,12">
+                    <StackPanel>
+                        <TextBlock Text="What happened? (required)" FontWeight="SemiBold" Margin="0,0,0,4"/>
+                        <TextBox x:Name="TxtWhat" Height="84" AcceptsReturn="True" TextWrapping="Wrap"
+                                 VerticalContentAlignment="Top" VerticalScrollBarVisibility="Auto"/>
+
+                        <TextBlock Text="Where / which scene? (e.g. city street, beach sand, open water, menu)"
+                                   FontWeight="SemiBold" Margin="0,12,0,4"/>
+                        <TextBox x:Name="TxtScene"/>
+
+                        <Grid Margin="0,12,0,0">
+                            <Grid.ColumnDefinitions>
+                                <ColumnDefinition Width="*"/>
+                                <ColumnDefinition Width="*"/>
+                                <ColumnDefinition Width="*"/>
+                            </Grid.ColumnDefinitions>
+                            <StackPanel Grid.Column="0" Margin="0,0,8,0">
+                                <TextBlock Text="Can you reproduce it?" FontWeight="SemiBold" Margin="0,0,0,4"/>
+                                <ComboBox x:Name="CmbRepro" SelectedIndex="0">
+                                    <ComboBoxItem Content="yes"/>
+                                    <ComboBoxItem Content="sometimes"/>
+                                    <ComboBoxItem Content="once"/>
+                                    <ComboBoxItem Content="not sure"/>
+                                </ComboBox>
+                            </StackPanel>
+                            <StackPanel Grid.Column="1" Margin="0,0,8,0">
+                                <TextBlock Text="Native FPS you saw (optional)" FontWeight="SemiBold" Margin="0,0,0,4"/>
+                                <TextBox x:Name="TxtNativeFps"/>
+                            </StackPanel>
+                            <StackPanel Grid.Column="2">
+                                <TextBlock Text="Frame-Gen FPS you saw (optional)" FontWeight="SemiBold" Margin="0,0,0,4"/>
+                                <TextBox x:Name="TxtFgFps"/>
+                            </StackPanel>
+                        </Grid>
+
+                        <CheckBox x:Name="ChkUsedLauncher" Content="Launched with jaxe Launcher" IsChecked="True" Margin="0,12,0,0"/>
+
+                        <TextBlock Text="Attach screenshot (optional — press F3 first so the overlay is visible)" FontWeight="SemiBold" Margin="0,12,0,4"/>
+                        <Grid>
+                            <Grid.ColumnDefinitions>
+                                <ColumnDefinition Width="*"/>
+                                <ColumnDefinition Width="Auto"/>
+                            </Grid.ColumnDefinitions>
+                            <TextBox x:Name="TxtScreenshot" Grid.Column="0" IsReadOnly="True" FontFamily="Consolas" Margin="0,0,8,0"/>
+                            <Button Grid.Column="1" Content="Pick image..." Style="{StaticResource SecondaryButton}" Click="BtnPickShot_Click"/>
+                        </Grid>
+                        <TextBlock Text="Note: images are not auto-redacted. Crop or avoid showing desktop filenames before attaching."
+                                   Foreground="{StaticResource StatusWarn}" FontSize="11.5" Margin="0,4,0,0"/>
+                    </StackPanel>
+                </Border>
+            </StackPanel>
+        </ScrollViewer>
+
+        <!-- Step 2: Sanitized Preview -->
+        <Grid x:Name="PanelPreview" Grid.Row="1" Visibility="Collapsed">
+            <Grid.RowDefinitions>
+                <RowDefinition Height="Auto"/>
+                <RowDefinition Height="*"/>
+                <RowDefinition Height="*"/>
+            </Grid.RowDefinitions>
+
+            <Border Grid.Row="0" Style="{StaticResource CardBorder}" Margin="0,0,0,8" Padding="12">
+                <StackPanel>
+                    <TextBlock Text="Sanitization Preview — Review before saving" FontWeight="SemiBold"/>
+                    <TextBlock x:Name="TxtRedactionSummary" Foreground="{StaticResource StatusOk}" Margin="0,4,0,0" TextWrapping="Wrap"/>
+                </StackPanel>
+            </Border>
+
+            <Grid Grid.Row="1" Margin="0,0,0,8">
+                <Grid.RowDefinitions>
+                    <RowDefinition Height="Auto"/>
+                    <RowDefinition Height="*"/>
+                </Grid.RowDefinitions>
+                <TextBlock Text="report.json (sanitized)" FontWeight="SemiBold" Margin="0,0,0,4"/>
+                <TextBox x:Name="TxtPreviewJson" Grid.Row="1" IsReadOnly="True" FontFamily="Consolas" FontSize="11.5"
+                         VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Auto" VerticalContentAlignment="Top"/>
+            </Grid>
+
+            <Grid Grid.Row="2">
+                <Grid.RowDefinitions>
+                    <RowDefinition Height="Auto"/>
+                    <RowDefinition Height="*"/>
+                </Grid.RowDefinitions>
+                <TextBlock Text="logs/last_run.redacted.log (last 250 lines + errors, sanitized)" FontWeight="SemiBold" Margin="0,0,0,4"/>
+                <TextBox x:Name="TxtPreviewLog" Grid.Row="1" IsReadOnly="True" FontFamily="Consolas" FontSize="11.5"
+                         VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Auto" VerticalContentAlignment="Top"/>
+            </Grid>
+        </Grid>
+
+        <!-- Footer actions -->
+        <Grid Grid.Row="2" Margin="0,12,0,0">
+            <Grid.ColumnDefinitions>
+                <ColumnDefinition Width="Auto"/>
+                <ColumnDefinition Width="*"/>
+                <ColumnDefinition Width="Auto"/>
+                <ColumnDefinition Width="Auto"/>
+                <ColumnDefinition Width="Auto"/>
+            </Grid.ColumnDefinitions>
+            <Button x:Name="BtnBack" Grid.Column="0" Content="Back to form" Style="{StaticResource SecondaryButton}"
+                    Visibility="Collapsed" Click="BtnBack_Click"/>
+            <Button Grid.Column="2" Content="Cancel" Style="{StaticResource SecondaryButton}" Margin="0,0,8,0" IsCancel="True"/>
+            <Button x:Name="BtnBuildPreview" Grid.Column="3" Content="Preview Sanitized Package" Style="{StaticResource PrimaryButton}"
+                    Click="BtnBuildPreview_Click"/>
+            <Button x:Name="BtnSendDisabled" Grid.Column="3" Content="Send to inbox (Coming later)" Style="{StaticResource SecondaryButton}"
+                    IsEnabled="False" Visibility="Collapsed" Margin="0,0,8,0"/>
+            <Button x:Name="BtnSaveZip" Grid.Column="4" Content="Save zip to disk" Style="{StaticResource PrimaryButton}"
+                    Visibility="Collapsed" Click="BtnSaveZip_Click"/>
+        </Grid>
+    </Grid>
+</Window>
