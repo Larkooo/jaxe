@@ -256,6 +256,39 @@ const MICRO: [[&[u8; 16]; 5]; 3] = [
     ],
 ];
 
+/// Whether 256-byte micro-tile CPU detiling is enabled (`JAXE_MICROTILES=0`
+/// disables).
+fn microtiles_enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("JAXE_MICROTILES").is_none_or(|v| v != "0"))
+}
+
+/// For each `chunk`-byte piece of a complete 2D 256-byte micro-tile's linear
+/// rows (`rows` rows), returns the piece index inside the tiled micro-tile.
+const fn micro_order(kind: usize, element_log2: usize, rows: usize, chunk: usize) -> [u8; 32] {
+    let pattern = MICRO[kind][element_log2];
+    let row_bytes = 256 / rows;
+    let mut order = [0; 32];
+    let mut i = 0;
+    while i < 256 / chunk {
+        let x = (i * chunk % row_bytes) >> element_log2;
+        let y = i * chunk / row_bytes;
+        let mut address = 0;
+        let mut bit = 0;
+        while bit < 8 {
+            let axis = pattern[2 * bit];
+            if axis == b'x' || axis == b'y' {
+                let coordinate = if axis == b'x' { x } else { y };
+                address |= ((coordinate >> (pattern[2 * bit + 1] - b'0')) & 1) << bit;
+            }
+            bit += 1;
+        }
+        order[i] = (address / chunk) as u8;
+        i += 1;
+    }
+    order
+}
+
 /// For each axis, the address bit each coordinate bit lands on.
 fn pattern(kind: usize, element_log2: u32, block_log2: u32) -> [Vec<u32>; 3] {
     let mut axes: [Vec<u32>; 3] = Default::default();
@@ -848,6 +881,13 @@ impl Layout {
         let n = self.desc.element_bytes as usize;
         let bytes = m.width as usize * n;
         let linear = self.desc.swizzle == Swizzle::LINEAR;
+        if DETILE
+            && !linear
+            && microtiles_enabled()
+            && self.detile_microtiles(src, dst, m, first, row_pitch)
+        {
+            return Ok(());
+        }
         let regular = (!linear).then(|| self.row_runs(m)).flatten();
         // Irregular or unaligned views use their individual column addresses.
         let mut runs = Vec::new();
@@ -908,6 +948,72 @@ impl Layout {
             }
         }
         Ok(())
+    }
+
+    /// Detiles a 2D non-tail mip one 256-byte micro-tile at a time while its
+    /// cache lines are hot (ported from macbox-gdk / staged-copy microtiles).
+    /// Returns false (writing nothing) for thick/3D/tail/unaligned layouts.
+    fn detile_microtiles(&self, src: &[u8], dst: &mut [u8], m: &Mip, slice: u32, pitch: usize) -> bool {
+        if self.thick
+            || m.depth != 1
+            || m.tail.is_some()
+            || self.desc.samples != 1
+            || self.desc.swizzle.xor()
+            || self.pattern.axes[0].is_empty()
+            || !self.alignment.is_power_of_two()
+            || self.alignment < 256
+        {
+            return false;
+        }
+        match (self.desc.swizzle.display(), self.desc.element_bytes) {
+            (false, 1) => self.micro_rows::<0, 0, 16, 16>(src, dst, m, slice, pitch),
+            (true, 1) => self.micro_rows::<1, 0, 16, 8>(src, dst, m, slice, pitch),
+            (false, 2) => self.micro_rows::<0, 1, 8, 16>(src, dst, m, slice, pitch),
+            (true, 2) => self.micro_rows::<1, 1, 8, 16>(src, dst, m, slice, pitch),
+            (false, 4) => self.micro_rows::<0, 2, 8, 16>(src, dst, m, slice, pitch),
+            (true, 4) => self.micro_rows::<1, 2, 8, 16>(src, dst, m, slice, pitch),
+            (false, 8) => self.micro_rows::<0, 3, 4, 16>(src, dst, m, slice, pitch),
+            (true, 8) => self.micro_rows::<1, 3, 4, 16>(src, dst, m, slice, pitch),
+            (false, 16) => self.micro_rows::<0, 4, 4, 16>(src, dst, m, slice, pitch),
+            (true, 16) => self.micro_rows::<1, 4, 4, 32>(src, dst, m, slice, pitch),
+            _ => false,
+        }
+    }
+
+    fn micro_rows<const KIND: usize, const ELEMENT_LOG2: usize, const ROWS: usize, const CHUNK: usize>(
+        &self,
+        src: &[u8],
+        dst: &mut [u8],
+        m: &Mip,
+        slice: u32,
+        pitch: usize,
+    ) -> bool {
+        let row_bytes = 256 / ROWS;
+        let width = row_bytes >> ELEMENT_LOG2;
+        if !(m.width as usize).is_multiple_of(width) || !(m.height as usize).is_multiple_of(ROWS) {
+            return false;
+        }
+        let order = const { micro_order(KIND, ELEMENT_LOG2, ROWS, CHUNK) };
+        let base = (u64::from(self.split(slice).0) * self.slice_size + m.offset) as usize;
+        let block_width = self.block[0] as usize;
+        let shift = self.alignment.trailing_zeros();
+        let x_offsets = &self.pattern.axes[0];
+        for y in (0..m.height as usize).step_by(ROWS) {
+            let row = base + self.row(m, y as u32, 0) as usize;
+            for x in (0..m.width as usize).step_by(width) {
+                let at = row + ((x >> block_width.trailing_zeros()) << shift) + x_offsets[x & (block_width - 1)] as usize;
+                let tile = src[at..at + 256].as_chunks::<CHUNK>().0;
+                let left = (x << ELEMENT_LOG2) + y * pitch;
+                for dy in 0..ROWS {
+                    let first = left + dy * pitch;
+                    let dst_chunks = dst[first..first + row_bytes].as_chunks_mut::<CHUNK>().0;
+                    for (dx, chunk) in dst_chunks.iter_mut().enumerate() {
+                        *chunk = tile[order[dy * (row_bytes / CHUNK) + dx] as usize];
+                    }
+                }
+            }
+        }
+        true
     }
 
     /// Borrow the run offsets for a row inside one tile (including shifted
@@ -1799,6 +1905,60 @@ mod tests {
                         }
                     }
                 }
+            }
+        }
+    }
+
+    #[test]
+    fn detile_microtiles_matches_layout_offset_across_all_modes() {
+        let swizzles = [
+            Swizzle::SW_256B_S,
+            Swizzle::SW_256B_D,
+            Swizzle::SW_4KB_S,
+            Swizzle::SW_4KB_D,
+            Swizzle::SW_64KB_S,
+            Swizzle::SW_64KB_D,
+        ];
+        for swizzle in swizzles {
+            for &(element_bytes, block) in &[(1u32, 1u32), (2, 1), (4, 1), (8, 4), (16, 4), (16, 1)] {
+                let d = Desc {
+                    dimension: Dimension::Tex2d,
+                    width: 1024,
+                    height: 512,
+                    depth: 2,
+                    mips: 4,
+                    element_bytes,
+                    block,
+                    samples: 1,
+                    swizzle,
+                };
+                let layout = Layout::new(&d).unwrap();
+                let tiled: Vec<u8> = (0..layout.size as usize)
+                    .map(|i| ((i.wrapping_mul(37)) ^ (i >> 5)) as u8)
+                    .collect();
+                let mut used = 0usize;
+                for slice in 0..layout.slices {
+                    for mip in 0..d.mips {
+                        let m = &layout.mips[mip as usize];
+                        let pitch = (m.width as usize * element_bytes as usize).next_multiple_of(256);
+                        let mut got = vec![0u8; pitch * m.height as usize];
+                        if layout.detile_microtiles(&tiled, &mut got, m, slice, pitch) {
+                            used += 1;
+                            for y in 0..m.height {
+                                for x in 0..m.width {
+                                    let src_off = layout.offset(mip, x, y, slice).unwrap() as usize;
+                                    let dst_off = y as usize * pitch + x as usize * element_bytes as usize;
+                                    assert_eq!(
+                                        &got[dst_off..dst_off + element_bytes as usize],
+                                        &tiled[src_off..src_off + element_bytes as usize],
+                                        "mismatch at swizzle={swizzle:?} bpe={element_bytes} slice={slice} mip={mip} ({x},{y})"
+                                    );
+                                }
+                            }
+                        }
+                    }
+                }
+                assert!(used > 0, "expected micro-tile fast path for {swizzle:?} bpe={element_bytes}");
             }
         }
     }
