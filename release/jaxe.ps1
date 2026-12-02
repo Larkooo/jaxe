@@ -86,7 +86,7 @@ function Save-Settings($s) { $s.GetEnumerator() | ForEach-Object { "$($_.Key)=$(
 # Proven base (jaxe balanced profile): every tier starts here.
 $Base = [ordered]@{
     JAXE_FSR_PC = 1; JAXE_AMBIENT = 0.75; JAXE_AMBIENT_AIR = 1.5; JAXE_AMBIENT_REFLECT = 1.0; JAXE_SCALAR_SPLITS = 0
-    JAXE_FRAMEGEN_AHEAD = 1; JAXE_FRAMEGEN_HUDLESS = 1; JAXE_PIPELINE_WAIT_MS = 16; JAXE_COMPUTE_WAIT_MS = 150; JAXE_COMPUTE_LATE_WAIT_MS = 50
+    JAXE_FRAMEGEN_AHEAD = 1; JAXE_FRAMEGEN_HUDLESS = 1; JAXE_COMPUTE_WAIT_MS = 5000; JAXE_COMPUTE_LATE_WAIT_MS = 400
     JAXE_HELPER_PRIORITY = 1; JAXE_SUBMIT_FRAMES = 2; JAXE_CARD_STEPS = 2; JAXE_PLACED_ORDER = 1; JAXE_FETCH_CHECK = 1
     JAXE_TEXTURE_NO_WAIT = 1; JAXE_TEXTURE_LOOK_MS = 350; JAXE_RELAY = 2; JAXE_WIDE_BACK = 1; JAXE_WIDE_SPIN = 100
     JAXE_CARD_REHASH_RUNS = 1; JAXE_JOIN_COPIES = 1; JAXE_JOIN_BARRIERS = 1; JAXE_UP_QUEUE = 1; JAXE_INDIRECT_WINDOW = 0
@@ -115,14 +115,11 @@ $Base = [ordered]@{
     # mimalloc gives freed memory back at once instead of holding it: steadier frames, lower peak RAM.
     MIMALLOC_PURGE_DELAY = 0; MIMALLOC_ARENA_EAGER_COMMIT = 0
     # Windows in CPU-mapped card memory: bounded so WDDM VRAM budget stays safe.
-    JAXE_WINDOWS_BAR_MB = 1024; JAXE_CARD_WINDOWS_MB = 2560
+    JAXE_WINDOWS_BAR_MB = 1024; JAXE_CARD_WINDOWS_MB = 1536
     JAXE_UP_QUEUE_KEEP_MB = 256
     JAXE_ECORE_OFFLOAD = 1
-    # Proven 1% low spike killers (from live RX 7800 XT + i7-13700K telemetry):
-    # - JAXE_GUARD_HOT=150 stops hot 64 KiB buffers re-faulting ~169x/frame (~16 ms guard-lock stalls)
-    # - JAXE_PREP_NULLS=1 skips nulling ~11,000 dead transient non-view slots/frame during heap sync
-    JAXE_GUARD_HOT = 150
-    JAXE_PREP_NULLS = 1
+    # Keep descriptor-nulling and guard-rest at stock exact behavior (zero stale bindless reads).
+    JAXE_PREP_NULLS = 0
     # Keep experimental VRAM/patch/detile/sync/clamp/shader overrides off by default until proven
     # neutral-or-better with zero artifacts on live 16 GB WDDM hardware.
     JAXE_BUFFERS_AHEAD = 0
@@ -150,9 +147,11 @@ function Get-Tier($hw, $s, [bool]$NoMod = $false) {
     $q = $s.Quality
     if ($q -eq 'Auto') { $q = if ($hw.VramGB -ge 16) { 'High' } elseif ($hw.VramGB -ge 12) { 'Medium' } else { 'Low' } }
     switch ($q) {
-        # Leave headroom under Windows' ~13.3 GB WDDM VRAM budget on 16 GB cards: crossing ~97%
-        # causes WDDM to evict allocations to system RAM over PCIe (GPU frame time jumps 30 -> 245 ms).
-        'High'   { $e.JAXE_TEXTURE_MAX = 1024; $e.JAXE_CARD_BUFFERS_MB = 512 }
+        # Leave headroom under Windows' ~13.2 GB WDDM VRAM budget on 16 GB cards (especially when
+        # desktop apps hold 2-3 GB VRAM): keep textures trimming at 76% while room stops at 90% so
+        # WDDM never spills render targets to PCIe (4 FPS collapse) and textures never hit null_no_room.
+        'High'   { $e.JAXE_TEXTURE_MAX = 1024; $e.JAXE_CARD_BUFFERS_MB = 512; $e.JAXE_CARD_WINDOWS_MB = 1536
+                   $e.JAXE_TEXTURE_KEEP_PERCENT = 76; $e.JAXE_TEXTURE_ROOM_PERCENT = 90 }
         'Medium' { $e.JAXE_TEXTURE_MAX = 1024; $e.JAXE_TEXTURE_ROOM_PERCENT = 75; $e.JAXE_TEXTURE_KEEP_PERCENT = 60
                    $e.JAXE_CARD_BUFFERS_MB = 1024; $e.JAXE_CARD_WINDOWS_MB = 768; $e.JAXE_CARD_WINDOWS_PERCENT = 70
                    $e.JAXE_CARD_ROOM_FOR_TARGETS_MB = 2560 }
@@ -175,8 +174,7 @@ function Get-Tier($hw, $s, [bool]$NoMod = $false) {
     $e.JAXE_LATE_WAIT_LISTS = if ($hw.RamGB -ge 24) { 256 } else { 128 }
     $e.JAXE_SNAPSHOT_POOL = 24; $e.JAXE_STAGING_MAX_MB = 96
     $e.JAXE_STAGING_IDLE_MS = 1000; $e.JAXE_WINDOW_IDLE_MS = 2000
-    # Evict idle card windows after 10 s instead of 30 s so loading-screen windows free ~1.2 GB VRAM sooner.
-    $e.JAXE_CARD_WINDOW_IDLE_MS = 10000
+    $e.JAXE_CARD_WINDOW_IDLE_MS = 30000
     $e.JAXE_READ_KEEP_MB = 8
     # Upload spares stay 128 MB: at 8/24 MB every frame made its upload memory anew (~330 buffers a
     # second, GBs zeroed), which cost p10 fps and slow frames and raised peak RAM, not lowered it.
@@ -186,7 +184,8 @@ function Get-Tier($hw, $s, [bool]$NoMod = $false) {
     $e.JAXE_PIPELINE_WORKERS = if ($t -ge 16) { 8 } else { [math]::Max(2, [int]($t / 4)) }
     if ($t -ge 12) { $e.JAXE_LANE_CORE = 1 }
     # List translation: more threads on big CPUs (4 cannot keep up there), fewer on smaller ones.
-    if ($t -ge 16) { $e.JAXE_THIN_THREADS = 8; $e.JAXE_LAND_THREADS = 4 }
+    if ($t -ge 20) { $e.JAXE_THIN_THREADS = 12; $e.JAXE_LAND_THREADS = 4 }
+    elseif ($t -ge 16) { $e.JAXE_THIN_THREADS = 8; $e.JAXE_LAND_THREADS = 4 }
     elseif ($t -ge 12) { $e.JAXE_THIN_THREADS = 6 }
     if ($t -lt 12) { $e.JAXE_THIN_THREADS = 4; $e.JAXE_LAND_THREADS = 2; $e.JAXE_JOIN_PARTS = 12 }
     if ($t -le 12) { $e.JAXE_HELPER_PRIORITY = 0; $e.JAXE_SUBMIT_FRAMES = 1 }
