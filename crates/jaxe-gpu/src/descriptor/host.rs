@@ -3943,6 +3943,20 @@ impl HostHeap {
             // Not a view of ours (never written, or of a resource the
             // title released): nothing to read.
             if shown != 0 {
+                if !for_draw && tag != VIEW_TAG && !self.sampler && prep_nulls() {
+                    let old_view = view_at(shown as u32, (shown >> 32) as u32);
+                    let keep_slot = match old_view {
+                        Some(ref v) => {
+                            !matches!(v, View::Unordered(..) | View::Placed(true, ..))
+                                && !is_texture_view(v)
+                        }
+                        None => self.kept_in(index).is_none(),
+                    };
+                    if keep_slot {
+                        let _ = self.note_buffer(index, None, false);
+                        return None;
+                    }
+                }
                 self.quick_is(index, 0);
                 self.made.set(index, 0);
                 self.make_null(index);
@@ -5455,6 +5469,16 @@ pub(crate) fn pop_causes() -> [u64; 4] {
     let all: u64 = REWRITTEN[..4].iter().map(|n| n.load(Relaxed)).sum();
     let kept = REWRITTEN[4].load(Relaxed);
     [all.saturating_sub(kept), kept, LATE[3].load(Relaxed), STALE[0].load(Relaxed)]
+}
+
+/// Whether heap sync (`!for_draw`) leaves dead non-view descriptor slots in
+/// place instead of nulling them (`JAXE_PREP_NULLS=1`, ported from macbox-gdk
+/// `MACBOX_PREP_NULLS`). Skips thousands of redundant D3D12 null-view calls
+/// per frame on transient buffer/CBV slots while still nulling UAV write views,
+/// texture views, and any slot later read by a draw (`for_draw == true`).
+fn prep_nulls() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("JAXE_PREP_NULLS").is_some_and(|v| v == "1"))
 }
 
 /// Whether a slot already made from its record is told so without the lock

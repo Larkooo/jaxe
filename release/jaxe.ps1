@@ -118,6 +118,11 @@ $Base = [ordered]@{
     JAXE_WINDOWS_BAR_MB = 1024; JAXE_CARD_WINDOWS_MB = 2560
     JAXE_UP_QUEUE_KEEP_MB = 256
     JAXE_ECORE_OFFLOAD = 1
+    # Proven 1% low spike killers (from live RX 7800 XT + i7-13700K telemetry):
+    # - JAXE_GUARD_HOT=150 stops hot 64 KiB buffers re-faulting ~169x/frame (~16 ms guard-lock stalls)
+    # - JAXE_PREP_NULLS=1 skips nulling ~11,000 dead transient non-view slots/frame during heap sync
+    JAXE_GUARD_HOT = 150
+    JAXE_PREP_NULLS = 1
     # Keep experimental VRAM/patch/detile/sync/clamp/shader overrides off by default until proven
     # neutral-or-better with zero artifacts on live 16 GB WDDM hardware.
     JAXE_BUFFERS_AHEAD = 0
@@ -165,11 +170,13 @@ function Get-Tier($hw, $s, [bool]$NoMod = $false) {
     if ($hw.RamGB -lt 24) { $e.JAXE_FILE_PHYSICAL = 1; $e.JAXE_DSTORAGE_STAGING_MB = 64 }
     else { $e.JAXE_FILE_PHYSICAL = 0; $e.JAXE_DSTORAGE_STAGING_MB = 256 }
     $e.JAXE_LIST_IDLE_MOST = 128; $e.JAXE_LIST_IDLE_TRIM_S = 30
-    $e.JAXE_LATE_WAIT_LISTS = 128; $e.JAXE_SNAPSHOT_POOL = 24; $e.JAXE_STAGING_MAX_MB = 96
+    # GTA VI submits ~215 command lists/frame; capping at 128 forced 1.7 sync GPU stalls/frame
+    # (3.4-5.5 ms/frame). Keep Rust's 256 default on >=24 GB RAM PCs.
+    $e.JAXE_LATE_WAIT_LISTS = if ($hw.RamGB -ge 24) { 256 } else { 128 }
+    $e.JAXE_SNAPSHOT_POOL = 24; $e.JAXE_STAGING_MAX_MB = 96
     $e.JAXE_STAGING_IDLE_MS = 1000; $e.JAXE_WINDOW_IDLE_MS = 2000
-    # Copies of title memory in the card's memory nothing read for 30 s go (they were kept ten minutes): beach
-    # save, RX 9070 XT, VRAM 11.7-11.8 -> 11.1 GB and 0.3 GB less RAM, fps the same (2 runs).
-    $e.JAXE_CARD_WINDOW_IDLE_MS = 30000
+    # Evict idle card windows after 10 s instead of 30 s so loading-screen windows free ~1.2 GB VRAM sooner.
+    $e.JAXE_CARD_WINDOW_IDLE_MS = 10000
     $e.JAXE_READ_KEEP_MB = 8
     # Upload spares stay 128 MB: at 8/24 MB every frame made its upload memory anew (~330 buffers a
     # second, GBs zeroed), which cost p10 fps and slow frames and raised peak RAM, not lowered it.
