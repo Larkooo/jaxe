@@ -11677,10 +11677,25 @@ impl Host {
                 crate::capture::probe(&self.device, list, texture)
             };
             #[cfg(feature = "diagnostics")]
-            let watched = if composed {
-                None
-            } else {
+            let watched = if !composed {
                 crate::popwatch::take(&self.device, list, texture)
+            } else if crate::popwatch::on() {
+                // Two planes: the picture shown is the composite in the back
+                // buffer, so that is what is watched.
+                list.ResourceBarrier(&[transition(
+                    &back,
+                    D3D12_RESOURCE_STATE_COPY_DEST,
+                    D3D12_RESOURCE_STATE_COPY_SOURCE,
+                )]);
+                let taken = crate::popwatch::take(&self.device, list, &back);
+                list.ResourceBarrier(&[transition(
+                    &back,
+                    D3D12_RESOURCE_STATE_COPY_SOURCE,
+                    D3D12_RESOURCE_STATE_COPY_DEST,
+                )]);
+                taken
+            } else {
+                None
             };
             p.panel.draw(self, copy, &back, (width, height), format);
             #[cfg(not(feature = "diagnostics"))]

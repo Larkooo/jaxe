@@ -1220,6 +1220,9 @@ mod tests {
         Present(&'static str, Log),
         /// Takes others of its kind, waits that are met, and signals along.
         Group(Vec<&'static str>, Log, Vec<(usize, u64)>),
+        /// Stands for its parts, which take its place (and its number) in
+        /// the line: a submission prepared by a thread of ours.
+        Folded(Vec<T>),
     }
 
     impl Work for T {
@@ -1237,7 +1240,16 @@ mod tests {
             matches!(self, T::Present(..))
         }
         fn runs(&self) -> bool {
-            matches!(self, T::Run(..) | T::Slow(..) | T::Group(..))
+            matches!(self, T::Run(..) | T::Slow(..) | T::Group(..) | T::Folded(..))
+        }
+        fn folded(&self) -> bool {
+            matches!(self, T::Folded(..))
+        }
+        fn unfold(self) -> Vec<T> {
+            match self {
+                T::Folded(parts) => parts,
+                other => vec![other],
+            }
         }
         fn take_along(&mut self, next: T) -> Result<bool, T> {
             let T::Group(names, _, signals) = self else {
@@ -1281,6 +1293,7 @@ mod tests {
                         crate::fence::set(fence as This, value);
                     }
                 }
+                T::Folded(..) => unreachable!("its parts go, not it"),
             }
         }
         fn mark_now() -> u64 {
@@ -1349,6 +1362,27 @@ mod tests {
         look(&lane);
         assert!(MARKS.take().is_empty());
         assert_eq!(*log.lock().unwrap(), ["a", "b", "c", "d", "x+y", "present"]);
+    }
+
+    /// The parts of one submission share its number. A wait among them that
+    /// is not met is put back where it was, before the part behind it. Put
+    /// back by number alone it went behind that part, which then ran before
+    /// the wait was met (what it drew from was not written yet: pieces of
+    /// the picture missing for a frame).
+    #[test]
+    fn an_unmet_wait_between_a_submissions_parts_stays_before_the_part_behind_it() {
+        let lane = Lane::new();
+        let log: Log = Default::default();
+        let f = fence();
+        let part = |name| T::Group(vec![name], log.clone(), Vec::new());
+        lane.push(1, [T::Folded(vec![part("x"), T::Wait(f, 1), part("y")])]);
+        // Another queue's, behind it in the line: it does not stand at the wait.
+        lane.push(2, [T::Run("other", log.clone())]);
+        look(&lane);
+        assert_eq!(*log.lock().unwrap(), ["x", "other"], "y stands at the wait");
+        crate::fence::set(f as This, 1);
+        look(&lane);
+        assert_eq!(*log.lock().unwrap(), ["x", "other", "y"]);
     }
 
     fn fence() -> usize {

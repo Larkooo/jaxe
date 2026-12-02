@@ -2237,7 +2237,7 @@ mod tests {
         assert_eq!((m.right_trigger, m.buttons), (1.0, RIGHT_SHOULDER));
         // F again: out.
         let (_, _, car) = go(&[key(b'F')], mouse(false, false), car);
-        assert_eq!(car.0, false);
+        assert!(!car.0);
     }
 
     #[test]
