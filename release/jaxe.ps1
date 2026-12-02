@@ -105,40 +105,18 @@ $Base = [ordered]@{
     JAXE_BURY_LAG = 4; JAXE_SNAPSHOT_POOL = 32; JAXE_MEMORY_MAP = 0; JAXE_FILE_PHYSICAL = 'auto'
     JAXE_STAGING_BAR = 0; JAXE_SEND_BAR = 0
     JAXE_VIEW_HEAP_BITS = 22          # upstream: larger descriptor heap so dense scenes never refuse draws
+    JAXE_SKIP_PIPELINES = '240cb516c1af0bc3'   # RDNA4 driver crash in one hair-shadow shader
     JAXE_KBM_PC = 1; JAXE_PANEL = 1
     # Game buffers used in place on the card instead of copied back every frame (far less copy
-    # time per frame), title-thread fill, and 64 KiB buffer pre-allocator during logos.
+    # time per frame), FSR 4 Performance, title-thread fill.
     JAXE_PORT_CONSTANTS = 1; JAXE_PORT_ALL = 1; JAXE_CARD_BUFFERS_MIN_MB = 1; JAXE_WINDOW_KB = 512
     # Constant views read in place, not copied into each list's scratch (less shared memory).
     JAXE_PORT_CBV = 1
     JAXE_FSR_4K = 'performance'; JAXE_FILL_TITLE = 2
     # mimalloc gives freed memory back at once instead of holding it: steadier frames, lower peak RAM.
     MIMALLOC_PURGE_DELAY = 0; MIMALLOC_ARENA_EAGER_COMMIT = 0
-    # Windows in CPU-mapped card memory: bounded so WDDM VRAM budget stays safe.
-    JAXE_WINDOWS_BAR_MB = 1024; JAXE_CARD_WINDOWS_MB = 1536
-    JAXE_UP_QUEUE_KEEP_MB = 256
-    JAXE_ECORE_OFFLOAD = 1
-    # Keep descriptor-nulling and guard-rest at stock exact behavior (zero stale bindless reads).
-    JAXE_PREP_NULLS = 0
-    # Keep experimental VRAM/patch/detile/sync/clamp/shader overrides off by default until proven
-    # neutral-or-better with zero artifacts on live 16 GB WDDM hardware.
-    JAXE_BUFFERS_AHEAD = 0
-    JAXE_BVH_RESERVED = 0
-    JAXE_VRAM_RESERVE = 0
-    JAXE_GPU_DETILE = 0
-    JAXE_SYNC_CACHE_ONLY = 0
-    JAXE_CLAMP_SCAN = 0
-    JAXE_PRELUDE_POOL = 0
-    JAXE_JOIN_BORROW = 0
-    JAXE_JOIN_SEND = 0
-    JAXE_INDIRECT_BATCH_WIDE = 0
-    JAXE_TITLE_CBV_ALIGN = '0'
-    JAXE_TITLE_RING_PAGES = 32
-    JAXE_TITLE_PUMP_RETIRE = 0
-    JAXE_TITLE_STREAM_RING = 16
-    JAXE_TITLE_TEX_JOB_CAPS = 1
-    JAXE_TITLE_SUBMIT_MERGE = 0
-    JAXE_SKIP_PIPELINES = '240cb516c1af0bc3'
+    # Windows in CPU-mapped card memory: the default policy lets them grow until the GPU slows down; capped.
+    JAXE_WINDOWS_BAR_MB = 1024; JAXE_CARD_WINDOWS_MB = 2560
 }
 
 # Tier: what this PC gets. Returns env overrides and a one-line summary.
@@ -147,11 +125,10 @@ function Get-Tier($hw, $s, [bool]$NoMod = $false) {
     $q = $s.Quality
     if ($q -eq 'Auto') { $q = if ($hw.VramGB -ge 16) { 'High' } elseif ($hw.VramGB -ge 12) { 'Medium' } else { 'Low' } }
     switch ($q) {
-        # Leave headroom under Windows' ~13.2 GB WDDM VRAM budget on 16 GB cards (especially when
-        # desktop apps hold 2-3 GB VRAM): keep textures trimming at 76% while room stops at 90% so
-        # WDDM never spills render targets to PCIe (4 FPS collapse) and textures never hit null_no_room.
-        'High'   { $e.JAXE_TEXTURE_MAX = 1024; $e.JAXE_CARD_BUFFERS_MB = 512; $e.JAXE_CARD_WINDOWS_MB = 1536
-                   $e.JAXE_TEXTURE_KEEP_PERCENT = 76; $e.JAXE_TEXTURE_ROOM_PERCENT = 90 }
+        # Leave headroom under the VRAM budget: Windows can shrink the budget during play, and what
+        # does not fit spills into system RAM, where the GPU reads it slowly over PCIe (textures load
+        # late or stay black). Texture room/keep and window caps below the base's policy corrupted textures.
+        'High'   { $e.JAXE_TEXTURE_MAX = 1024; $e.JAXE_CARD_BUFFERS_MB = 512 }
         'Medium' { $e.JAXE_TEXTURE_MAX = 1024; $e.JAXE_TEXTURE_ROOM_PERCENT = 75; $e.JAXE_TEXTURE_KEEP_PERCENT = 60
                    $e.JAXE_CARD_BUFFERS_MB = 1024; $e.JAXE_CARD_WINDOWS_MB = 768; $e.JAXE_CARD_WINDOWS_PERCENT = 70
                    $e.JAXE_CARD_ROOM_FOR_TARGETS_MB = 2560 }
@@ -161,39 +138,33 @@ function Get-Tier($hw, $s, [bool]$NoMod = $false) {
                    $e.JAXE_CARD_ROOM_FOR_TARGETS_MB = 2048; $e.JAXE_SEGMENT_TIGHT = 85; $e.JAXE_WINDOW_BUDGET_MB = 96
                    $e.JAXE_CARD_WINDOWS_MB = 384; $e.JAXE_CARD_WINDOWS_PERCENT = 65 }
     }
-    # RDNA4-only compiler crash workaround (not needed on RDNA3 / RX 7800 XT).
-    if ($hw.Gen -eq 'RDNA4') { $e.JAXE_SKIP_PIPELINES = '240cb516c1af0bc3' }
     # RAM: every PC gets the lean pools. The game's own memory is backed by a file on the SSD only on
     # PCs under 24 GB (less commit, at the cost of disk reads): on 32 GB it went out to disk and came
     # back while the world streamed in, frames of 200+ ms while moving.
-    if ($hw.RamGB -lt 24) { $e.JAXE_FILE_PHYSICAL = 1; $e.JAXE_DSTORAGE_STAGING_MB = 64 }
-    else { $e.JAXE_FILE_PHYSICAL = 0; $e.JAXE_DSTORAGE_STAGING_MB = 256 }
+    if ($hw.RamGB -lt 24) { $e.JAXE_FILE_PHYSICAL = 1 } else { $e.JAXE_FILE_PHYSICAL = 0 }
     $e.JAXE_LIST_IDLE_MOST = 128; $e.JAXE_LIST_IDLE_TRIM_S = 30
-    # GTA VI submits ~215 command lists/frame; capping at 128 forced 1.7 sync GPU stalls/frame
-    # (3.4-5.5 ms/frame). Keep Rust's 256 default on >=24 GB RAM PCs.
-    $e.JAXE_LATE_WAIT_LISTS = if ($hw.RamGB -ge 24) { 256 } else { 128 }
-    $e.JAXE_SNAPSHOT_POOL = 24; $e.JAXE_STAGING_MAX_MB = 96
+    $e.JAXE_LATE_WAIT_LISTS = 128; $e.JAXE_SNAPSHOT_POOL = 24; $e.JAXE_STAGING_MAX_MB = 96
     $e.JAXE_STAGING_IDLE_MS = 1000; $e.JAXE_WINDOW_IDLE_MS = 2000
+    # Copies of title memory in the card's memory nothing read for 30 s go (they were kept ten minutes): beach
+    # save, RX 9070 XT, VRAM 11.7-11.8 -> 11.1 GB and 0.3 GB less RAM, fps the same (2 runs).
     $e.JAXE_CARD_WINDOW_IDLE_MS = 30000
     $e.JAXE_READ_KEEP_MB = 8
     # Upload spares stay 128 MB: at 8/24 MB every frame made its upload memory anew (~330 buffers a
     # second, GBs zeroed), which cost p10 fps and slow frames and raised peak RAM, not lowered it.
     $e.JAXE_SEND_SPARE_MB = 128; $e.JAXE_SCRATCH_SPARE_MB = 128
-    # CPU: worker threads by core count; dedicate one P-core to jaxe-submit on >=12 thread CPUs.
+    # CPU: worker threads by core count (6-core parts keep 2 pipeline workers, the game needs the rest).
     $t = $hw.Threads
-    $e.JAXE_PIPELINE_WORKERS = if ($t -ge 16) { 8 } else { [math]::Max(2, [int]($t / 4)) }
-    if ($t -ge 12) { $e.JAXE_LANE_CORE = 1 }
+    $e.JAXE_PIPELINE_WORKERS = [math]::Max(2, [math]::Min(6, [int]($t / 4)))
     # List translation: more threads on big CPUs (4 cannot keep up there), fewer on smaller ones.
-    if ($t -ge 20) { $e.JAXE_THIN_THREADS = 12; $e.JAXE_LAND_THREADS = 4 }
-    elseif ($t -ge 16) { $e.JAXE_THIN_THREADS = 8; $e.JAXE_LAND_THREADS = 4 }
+    if ($t -ge 16) { $e.JAXE_THIN_THREADS = 8; $e.JAXE_LAND_THREADS = 4 }
     elseif ($t -ge 12) { $e.JAXE_THIN_THREADS = 6 }
     if ($t -lt 12) { $e.JAXE_THIN_THREADS = 4; $e.JAXE_LAND_THREADS = 2; $e.JAXE_JOIN_PARTS = 12 }
     if ($t -le 12) { $e.JAXE_HELPER_PRIORITY = 0; $e.JAXE_SUBMIT_FRAMES = 1 }
 
     # Console profile: Series X (less flicker, fuller LODs) needs 32 GB RAM and a 16 GB card;
-    # Series S makes the title itself use less memory. Auto stays Series S: Series X halves fps
-    # while driving (16.5 vs 30.0 median) and pushes 16 GB Windows WDDM VRAM to 99%.
+    # Series S makes the title itself use less memory (16 GB RAM PCs).
     $cp = $s.Console -replace ' \(.*$', ''
+    # Auto is Series S: Series X halves fps while driving (same build: 16.5 vs 30.0 median); pick it by hand.
     if ($cp -eq 'Auto') { $cp = 'Series S' }
     $console = if ($cp -eq 'Series X') { 'series-x' } else { 'series-s' }
     # FSR 4K swaps in a Series X frontend: with Series S the title exits at start.
@@ -230,7 +201,7 @@ function Get-Tier($hw, $s, [bool]$NoMod = $false) {
         $res = "$natural $cp"
     }
 
-    # Upscaler: FSR 4 (RDNA4 / RX 9000, or RX 7000/6000 with 2026 INT8 FSR 4.1 driver) or FSR 3.1.
+    # Upscaler: FSR 4 (RDNA4 / RX 9000) or FSR 3.1 (any card) at the chosen quality; Off = the game's own.
     $up = ($s.Upscaler -replace ' \(.*$', '')
     if ($up -eq 'Auto') { $up = if ($hw.Gen -in 'RDNA4', 'RDNA3', 'RDNA2') { 'FSR 4' } else { 'FSR 3' } }
     # FSR 4: RX 9000 always; RX 7000 / RX 6000 with a 2026 driver (AMD's INT8 FSR 4.1). The runtime asks the
@@ -381,20 +352,8 @@ function Start-Game($s, $hw) {
     # driver change it takes minutes. Closing its window skips the rest; the game starts either way.
     # (A brand-new install has no pipelines recorded: the first session records them, later launches compile.)
     if ($s.Precompile -ne 'Off') {
-        # Ensure shipped early-pipelines.txt is seeded into the launcher's cache dir.
-        $pipeDir = Join-Path $Root 'cache\pipelines'
-        $earlyDst = Join-Path $pipeDir 'early-pipelines.txt'
-        if (-not (Test-Path -LiteralPath $earlyDst)) {
-            foreach ($cand in @((Join-Path $Root 'early-pipelines.txt'), (Join-Path (Split-Path $Root) 'installer\early-pipelines.txt'), (Join-Path $Root 'installer\early-pipelines.txt'))) {
-                if (Test-Path -LiteralPath $cand) {
-                    New-Item -ItemType Directory -Force $pipeDir | Out-Null
-                    Copy-Item -LiteralPath $cand -Destination $earlyDst -Force
-                    break
-                }
-            }
-        }
         if ($f) { $f.Hide() }
-        Start-Process -FilePath (New-PrepCmd $hw $tier.Console $false) -WorkingDirectory $Root -Wait
+        Start-Process -FilePath (New-PrepCmd $hw $false) -WorkingDirectory $Root -Wait
         if ($f) { $f.Show() }
     }
     New-Item -ItemType Directory -Force "$Root\logs" | Out-Null
@@ -410,29 +369,22 @@ function Start-Game($s, $hw) {
 # Temp batch file: translate all shaders (shaders.rpf + the game exe), then compile every recorded pipeline.
 # Run from $Root; the game folder comes from JAXE_GAME_DIR (set by Set-GameEnv) and is expanded inside
 # quotes, so spaces, &, ^ and % in folder names are safe. Deletes itself when done.
-function New-PrepCmd($hw, $console, $pause) {
+function New-PrepCmd($hw, $pause) {
     $jobs = [math]::Max(2, [int]($hw.Threads * 2 / 3))
     $cmd = Join-Path $env:TEMP "jaxe-prep-$(Get-Random).cmd"
     $end = if ($pause) { @('echo.', 'echo Done. You can close this window.', 'pause') } else { @() }
-    @('@echo off', 'title Preparing shaders and pipelines (first time: eliminates gameplay stutter)',
-      'echo Step 1/3: translating shaders (skips what is already cached)...',
+    @('@echo off', 'title Preparing shaders (first time after an update: several minutes)',
+      'echo Step 1/2: translating shaders (skips what is done)...',
       ".\jaxe.exe shaders `"%JAXE_GAME_DIR%\shaders.rpf`" `"%JAXE_GAME_DIR%\$GameExeName`"",
-      'if not exist ".\cache\pipelines\known-pipelines.bin" (',
-      '  echo Step 2/3: capturing title pipelines on first run ^(so first gameplay has zero shader stutter^)...',
-      "  .\jaxe.exe run --console $console `"%JAXE_GAME_DIR%\$GameExeName`" --execute --preload-only",
-      ') else (',
-      '  echo Step 2/3: known-pipelines.bin already present.',
-      ')',
-      'echo Step 3/3: compiling pipelines into AMD 10-part driver cache (skips what is done)...',
-      ".\jaxe.exe warm --jobs $jobs --progress") + $end + @('(goto) 2>nul & del "%~f0"') | Set-Content -LiteralPath $cmd -Encoding ASCII
+      'echo Step 2/2: compiling pipelines (skips what is done)...',
+      ".\jaxe.exe warm --jobs $jobs") + $end + @('(goto) 2>nul & del "%~f0"') | Set-Content -LiteralPath $cmd -Encoding ASCII
     $cmd
 }
 
 function Start-Warm($s, $hw) {
     if (-not (Test-Ready $s)) { return }
-    $tier = Get-Tier $hw $s
-    Set-GameEnv $s $tier
-    Start-Process -FilePath (New-PrepCmd $hw $tier.Console $true) -WorkingDirectory $Root
+    Set-GameEnv $s (Get-Tier $hw $s)
+    Start-Process -FilePath (New-PrepCmd $hw $true) -WorkingDirectory $Root
 }
 
 function Reset-Shaders {
@@ -504,7 +456,7 @@ $s = Load-Settings
 if ($NoGui) { Start-Game $s $hw; exit }
 if ($Warm) {
     if (-not (Test-Ready $s)) { exit 1 }
-    $tier = Get-Tier $hw $s; Set-GameEnv $s $tier; $p = Start-Process -FilePath (New-PrepCmd $hw $tier.Console $false) -WorkingDirectory $Root -NoNewWindow -Wait -PassThru; exit $p.ExitCode
+    Set-GameEnv $s (Get-Tier $hw $s); $p = Start-Process -FilePath (New-PrepCmd $hw $false) -WorkingDirectory $Root -NoNewWindow -Wait -PassThru; exit $p.ExitCode
 }
 
 $Red = [Drawing.Color]::FromArgb(237, 28, 36); $Dark = [Drawing.Color]::FromArgb(20, 20, 22)

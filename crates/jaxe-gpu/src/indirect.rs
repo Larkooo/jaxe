@@ -574,9 +574,7 @@ fn batch_clamp() -> Option<&'static Clamp> {
     static CLAMP: std::sync::OnceLock<Option<Clamp>> = std::sync::OnceLock::new();
     CLAMP
         .get_or_init(|| {
-            let shape = batch::Shape::current();
-            let src = shape.source();
-            let made = host().ok_or_else(windows::core::Error::empty).and_then(|h| make_from(&h.device, &src));
+            let made = host().ok_or_else(windows::core::Error::empty).and_then(|h| make_from(&h.device, batch::SOURCE));
             match made {
                 Ok(c) => Some(c),
                 Err(e) => {
@@ -600,22 +598,21 @@ pub(crate) fn open_batch(
     recent: &[(u64, ID3D12Resource)],
     wait: bool,
 ) -> Option<(batch::Table, ID3D12Resource)> {
-    let shape = batch::Shape::current();
     let c = batch_clamp()?;
     let budget = list.budget()?;
     #[cfg(feature = "diagnostics")]
     list.note_op(|| "ours clamp-batch".into());
-    let (jobs, at) = list.scratch(shape.table())?;
+    let (jobs, at) = list.scratch(batch::TABLE)?;
     let (dst, base, before) = list.batch_place()?;
     let gpu = |b: &ID3D12Resource| {
         // SAFETY: a live buffer.
         Some(unsafe { b.GetGPUVirtualAddress() }).filter(|at| at.is_multiple_of(4))
     };
     // A source there is none of is the first again, which no job names.
-    let mut ids = [0u64; batch::MOST_SOURCES];
-    let mut sources = [gpu(source.1)?; batch::MOST_SOURCES];
+    let mut ids = [0u64; batch::SOURCES];
+    let mut sources = [gpu(source.1)?; batch::SOURCES];
     ids[0] = source.0;
-    let others = recent.iter().filter(|r| r.0 != source.0).take(shape.sources - 1);
+    let others = recent.iter().filter(|r| r.0 != source.0).take(batch::SOURCES - 1);
     for (i, (id, buffer)) in others.enumerate() {
         if let Some(at) = gpu(buffer) {
             // Bound, and read only if a job names it: kept alive like the
@@ -626,17 +623,17 @@ pub(crate) fn open_batch(
     }
     #[cfg(feature = "diagnostics")]
     crate::copystat::add(crate::copystat::C::IndirectBounded, 1);
-    batch::record_shape(c, shape, &list.list, (&dst, before), budget, &sources[..shape.sources], jobs, wait);
-    // SAFETY: the list's own upload memory of `shape.table()` bytes, 256-byte
+    batch::record(c, &list.list, (&dst, before), budget, sources, jobs, wait);
+    // SAFETY: the list's own upload memory of that many bytes, 256-byte
     // aligned, until it is reset.
-    Some((unsafe { batch::Table::with_jobs(at, base, &ids[..shape.sources], shape.jobs) }, dst))
+    Some((unsafe { batch::Table::new(at, base, ids) }, dst))
 }
 
 /// The batched clamp's root signature and pipeline on `device`, for the
 /// replayer.
 #[cfg(feature = "diagnostics")]
 pub(crate) fn batch_for(device: &ID3D12Device) -> windows::core::Result<(ID3D12RootSignature, ID3D12PipelineState)> {
-    make_from(device, &batch::old_source()).map(|c| (c.root, c.pso))
+    make_from(device, batch::SOURCE).map(|c| (c.root, c.pso))
 }
 
 fn uav_barrier() -> D3D12_RESOURCE_BARRIER {
@@ -3007,7 +3004,7 @@ void main(uint3 group : SV_GroupID, uint3 thread : SV_DispatchThreadID) {
             return;
         }
         let worker = compile_cs(&gpu.device, CS).expect("the worker must compile");
-        let pass = make_from(&gpu.device, &batch::old_source()).expect("the batched clamp must compile");
+        let pass = make_from(&gpu.device, batch::SOURCE).expect("the batched clamp must compile");
         let sig = gpu.signature(2, 12);
         for asked in [67_440u32, 115_200, 1 << 20, (1 << 20) + 1] {
             let runs = if asked > 1 << 20 { 65_535 } else { asked };
@@ -3095,7 +3092,7 @@ void main(uint3 group : SV_GroupID, uint3 thread : SV_DispatchThreadID) {
         let Some(mut warp) = WarpHarness::new() else {
             return;
         };
-        let pass = make_from(&warp.device, &batch::old_source()).expect("the batched clamp must compile on WARP");
+        let pass = make_from(&warp.device, batch::SOURCE).expect("the batched clamp must compile on WARP");
         let kinds = [0u32, 1, 2, 10];
         let values = [0u32, 1, 3, 100, 65_535, 65_536, 1 << 20, (1 << 23) - 1, 1 << 23, 1 << 24, (1 << 26) + 1, u32::MAX];
         // Every kind with many records, in two sources.
@@ -3176,7 +3173,7 @@ void main(uint3 group : SV_GroupID, uint3 thread : SV_DispatchThreadID) {
         let Some(mut warp) = WarpHarness::new() else {
             return;
         };
-        let pass = make_from(&warp.device, &batch::old_source()).expect("the batched clamp must compile on WARP");
+        let pass = make_from(&warp.device, batch::SOURCE).expect("the batched clamp must compile on WARP");
         const BUDGET: u32 = 1 << 27;
         // 2^26 vertices each, as much as a draw is let run: two fill it.
         for (times, records, filled) in [(1u32, 3u64, 2usize), (2, 1, 1), (1, 1, 1), (3, 1, 0)] {
@@ -3296,7 +3293,7 @@ void main(uint3 group : SV_GroupID, uint3 thread : SV_DispatchThreadID) {
             return;
         };
         const EXECUTIONS: u32 = 2355;
-        let pass = make_from(&gpu.device, &batch::old_source()).expect("the batched clamp must compile");
+        let pass = make_from(&gpu.device, batch::SOURCE).expect("the batched clamp must compile");
         let sig = gpu.signature(2, 12);
         let groups: Vec<u32> = vec![1; 2048];
         let src = dispatch_records(&gpu, &groups, 32);

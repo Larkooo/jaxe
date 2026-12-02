@@ -142,25 +142,10 @@ pub fn run(
     strict: bool,
     execute: bool,
     console: Console,
-    preload_only: bool,
 ) -> Result<()> {
     use std::sync::Arc;
     use jaxe_hle::{HleResolver, HostPolicy};
     use jaxe_loader::{BindReport, UnimplementedPolicy, WithTitleDlls};
-
-    let preload_only =
-        preload_only || std::env::var_os("JAXE_PRELOAD_ONLY").is_some_and(|v| v == "1");
-    if preload_only {
-        // Ensure every title CreatePipelineState call is recorded into `known-pipelines.bin`
-        // without wasting time compiling early pipelines during the capture boot.
-        // SAFETY: called before any background threads start.
-        unsafe {
-            std::env::set_var("JAXE_PIPELINE_BOOK", "1");
-            std::env::set_var("JAXE_EARLY_ALL", "0");
-            std::env::set_var("JAXE_PIPELINE_WAIT_MS", "0");
-            std::env::set_var("JAXE_SKIP_INTRO", "1");
-        }
-    }
 
     if execute {
         check_cpu_features()?;
@@ -388,16 +373,7 @@ pub fn run(
     if execute {
         let size = image.info().size_of_image as usize;
         // SAFETY: the image stays mapped and nothing of it has run yet.
-        unsafe {
-            jaxe_loader::resolution::apply_always(image.base(), size);
-            jaxe_loader::constant_ring::apply_asked(image.base(), size);
-            jaxe_loader::submit_merge::apply_asked(image.base(), size);
-            jaxe_loader::stream_limits::apply_asked(image.base(), size);
-            jaxe_loader::stream_pump::apply_asked(image.base(), size);
-            jaxe_loader::title_quality::apply_asked(image.base(), size);
-            jaxe_loader::rt_preset::apply_asked(image.base(), size);
-            jaxe_loader::glass_ssr::apply_asked(image.base(), size);
-        }
+        unsafe { jaxe_loader::resolution::apply_always(image.base(), size) };
     }
     #[cfg(windows)]
     if execute && fsr.is_none() {
@@ -426,10 +402,6 @@ pub fn run(
     jaxe_hle::runtime::set_title_dll_loader(Box::new(move |file| {
         late.load(file, show).map_err(|e| format!("{e:#}"))
     }));
-    #[cfg(windows)]
-    if preload_only {
-        spawn_preload_watcher();
-    }
     // SAFETY: imports are bound; from here on we run title code.
     let main = unsafe { Arc::new(image).spawn_main(dlls)? };
     let code = main
@@ -438,50 +410,6 @@ pub fn run(
     jaxe_hle::known_pipelines::flush();
     println!("title exited with {code}");
     Ok(())
-}
-
-/// Watches boot-time `CreatePipelineState` registrations during `--preload-only`
-/// and cleanly flushes `known-pipelines.bin` + exits once the boot burst settles,
-/// allowing `jaxe warm` to compile every needed pipeline before first gameplay.
-#[cfg(windows)]
-fn spawn_preload_watcher() {
-    let min_pipelines: u64 = std::env::var("JAXE_PRELOAD_MIN")
-        .ok()
-        .and_then(|v| v.trim().parse().ok())
-        .unwrap_or(500);
-    let settle_ms: u64 = std::env::var("JAXE_PRELOAD_SETTLE_MS")
-        .ok()
-        .and_then(|v| v.trim().parse().ok())
-        .unwrap_or(4000);
-    let max_wait_s: u64 = std::env::var("JAXE_PRELOAD_TIMEOUT_S")
-        .ok()
-        .and_then(|v| v.trim().parse().ok())
-        .unwrap_or(180);
-
-    let _ = std::thread::Builder::new()
-        .name("jaxe-preload-watch".into())
-        .spawn(move || {
-            let started = std::time::Instant::now();
-            loop {
-                std::thread::sleep(std::time::Duration::from_millis(250));
-                let noted = jaxe_hle::known_pipelines::noted_count();
-                let quiet_ms = jaxe_hle::known_pipelines::last_noted_ms_ago().unwrap_or(0);
-                let frames = jaxe_hle::frames_begun();
-                let settled = noted >= min_pipelines && quiet_ms >= settle_ms;
-                let entered_render = frames >= 2 && noted >= 100 && quiet_ms >= 2000;
-                let timed_out = started.elapsed().as_secs() >= max_wait_s;
-                if settled || entered_render || timed_out {
-                    jaxe_hle::known_pipelines::flush();
-                    println!(
-                        "PRELOAD_CAPTURED pipelines={noted} frames={frames} elapsed_s={:.1} timed_out={}",
-                        started.elapsed().as_secs_f64(),
-                        u8::from(timed_out)
-                    );
-                    let _ = std::io::Write::flush(&mut std::io::stdout());
-                    std::process::exit(0);
-                }
-            }
-        });
 }
 
 /// The debugging aids (README): scheduled stack dumps, watched values and

@@ -19,21 +19,15 @@
 mod agility;
 mod tally;
 #[cfg(windows)]
-mod ahead;
-#[cfg(windows)]
 mod ambient;
 #[cfg(windows)]
 mod lightprobe;
-#[cfg(windows)]
-mod texdetile;
 #[cfg(windows)]
 mod texlate;
 #[cfg(windows)]
 mod texstore;
 #[cfg(all(windows, feature = "diagnostics"))]
 mod capture;
-#[cfg(windows)]
-mod commit;
 #[cfg(windows)]
 mod compose;
 pub mod console;
@@ -45,7 +39,7 @@ mod copystat;
 #[cfg(all(windows, feature = "diagnostics"))]
 mod faultbook;
 #[cfg(windows)]
-pub mod cores;
+mod cores;
 pub mod descriptor;
 pub mod device;
 #[cfg(windows)]

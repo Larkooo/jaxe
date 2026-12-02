@@ -192,12 +192,10 @@ fn claim(resource: This, first: u32, there: u64) -> Option<Taken> {
     }
     let mut starting = Starting(Some(copy.clone()));
     let prev = super::PICKING.replace(Some(there));
-    let prev_ahead = super::IN_AHEAD.replace(true);
     let staging = super::staging(resource, &copy, first);
-    super::IN_AHEAD.set(prev_ahead);
     super::PICKING.set(prev);
     let Some(staging) = staging.filter(|s| {
-        !s.on_demand && !s.gpu_detile && s.first == s.level0 && !s.uploaded.load(Relaxed) && s.once.load(Relaxed)
+        !s.on_demand && s.first == s.level0 && !s.uploaded.load(Relaxed) && s.once.load(Relaxed)
     }) else {
         return turned_down();
     };
@@ -305,7 +303,6 @@ impl Worker {
     }
 
     fn work(self) {
-        crate::cores::keep_on_efficiency_cores("uploads-ahead");
         let mut value = 0;
         loop {
             let mut jobs = Vec::new();

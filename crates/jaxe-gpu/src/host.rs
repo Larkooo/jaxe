@@ -808,7 +808,6 @@ fn schedule_sweep_async() {
                 };
                 // SAFETY: sets only this background worker's priority.
                 unsafe { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL) };
-                crate::cores::keep_on_efficiency_cores("jaxe-sweep");
                 let Some((lock, cv)) = WAKE.get() else {
                     return;
                 };
@@ -851,15 +850,13 @@ fn sweep() {
     {
         return;
     }
-    crate::commit::sample();
     #[cfg(feature = "diagnostics")]
     crate::book::check();
     let mem = host().and_then(|h| h.video_memory());
     let shared_pressure = mem.is_some_and(|[_, _, s_budget, s_used]| {
         s_budget > 0 && u128::from(s_used) * 100 >= u128::from(s_budget) * 70
     });
-    let host_pressure = crate::residency::refresh() || shared_pressure || crate::commit::low();
-    let finished = FINISHED.load(Ordering::Relaxed);
+    let host_pressure = crate::residency::refresh() || shared_pressure;
     if host_pressure {
         // Not to zero: what in-flight lists use comes back next frame, and
         // making it anew was ~330 committed buffers a second for as long as
@@ -869,8 +866,6 @@ fn sweep() {
         trim_spare_chunks_to(if crate::residency::critical_commit() { 0 } else { WARM_SPARE });
         trim_upload_pool(upload_pool_budget());
         trim_preludes();
-        preludes::trim(finished);
-        upq::trim(5_000, 32 << 20);
         send::trim();
         card_steps::trim();
         crate::shadow::trim_snapshots();
@@ -878,20 +873,7 @@ fn sweep() {
         crate::list::thin::trim_backs(64);
     } else {
         trim_upload_pool(upload_pool_budget());
-        upq::trim(10_000, 64 << 20);
     }
-    crate::commit::valve(|| {
-        upq::trim(0, 0);
-        preludes::trim(finished);
-        let _ = crate::ahead::trim();
-        trim_spare_chunks_to(0);
-        trim_preludes_to(0);
-        send::trim();
-        card_steps::trim();
-        crate::shadow::trim_snapshots();
-        crate::list::trim_idle(32);
-        crate::list::thin::trim_backs(16);
-    });
     if let Some([_, _, s_budget, s_used]) = mem
         && s_budget > 0
     {
@@ -1092,7 +1074,6 @@ fn bury(finished: u64) {
                 };
                 // SAFETY: sets only this background worker's priority.
                 unsafe { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL) };
-                crate::cores::keep_on_efficiency_cores("jaxe-bury");
                 let Some((lock, cv)) = WAKE.get() else {
                     return;
                 };
@@ -4720,8 +4701,6 @@ mod panel;
 mod place;
 pub(crate) mod rec;
 mod send;
-mod joints;
-mod preludes;
 mod upq;
 pub(crate) use send::{goes_as_words, words_under};
 #[cfg(feature = "diagnostics")]
@@ -5176,7 +5155,6 @@ impl Host {
 
     /// Reclaim idle NON_LOCAL/shared memory pools after an `E_OUTOFMEMORY`.
     fn reclaim_for_oom(&self) {
-        crate::texdetile::drop_scratch();
         self.emergency_reclaim(true, "E_OUTOFMEMORY");
     }
 
@@ -7078,7 +7056,7 @@ impl Host {
             firsts.push(lists.len());
             if let Some(prelude) = {
                 let _p2_pr = crate::phase2_prof::span(crate::phase2_prof::t::SUB_PRELUDE);
-                list.prelude(this_submission, &uploads)
+                list.prelude(&uploads)
             } {
                 #[cfg(feature = "diagnostics")]
                 marks.push((lists.len(), crate::copystat::Timed::Prelude));
@@ -7215,33 +7193,14 @@ impl Host {
             // SAFETY: closed lists; the fence is ours.
             let signalled = {
                 let _p2_exec = crate::phase2_prof::span(crate::phase2_prof::t::SUB_EXEC_LISTS);
-                if joints::on()
-                    && !cuts.is_empty()
-                    && let Some(joint_lists) = joints::take(self, cuts.len(), *submitted)
-                {
-                    let mut combined = Vec::with_capacity(lists.len() + joint_lists.len());
+                unsafe {
                     let mut from = 0;
-                    for (to, joint) in cuts.into_iter().zip(joint_lists) {
-                        combined.extend_from_slice(&lists[from..to]);
-                        combined.push(Some(joint));
+                    for to in cuts.into_iter().chain([lists.len()]) {
+                        crate::phase2_prof::inc(crate::phase2_prof::c::COM_EXEC_LISTS);
+                        self.queue.ExecuteCommandLists(&lists[from..to]);
                         from = to;
                     }
-                    combined.extend_from_slice(&lists[from..]);
-                    unsafe {
-                        crate::phase2_prof::inc(crate::phase2_prof::c::COM_EXEC_LISTS);
-                        self.queue.ExecuteCommandLists(&combined);
-                        self.queue.Signal(&self.fence, *submitted)
-                    }
-                } else {
-                    unsafe {
-                        let mut from = 0;
-                        for to in cuts.into_iter().chain([lists.len()]) {
-                            crate::phase2_prof::inc(crate::phase2_prof::c::COM_EXEC_LISTS);
-                            self.queue.ExecuteCommandLists(&lists[from..to]);
-                            from = to;
-                        }
-                        self.queue.Signal(&self.fence, *submitted)
-                    }
+                    self.queue.Signal(&self.fence, *submitted)
                 }
             };
             awake::sent(&self.device);
@@ -8332,11 +8291,7 @@ impl HostList {
     /// from the other, if a list submitted earlier left it behind. For
     /// title-written textures refreshed on this submission (`uploads`), it
     /// records `CopyTextureRegion` right before the list runs.
-    fn prelude(
-        &self,
-        submission: u64,
-        uploads: &[(crate::texture::PreludeUpload, bool)],
-    ) -> Option<ID3D12CommandList> {
+    fn prelude(&self, uploads: &[(crate::texture::PreludeUpload, bool)]) -> Option<ID3D12CommandList> {
         crate::phase2_prof::inc(crate::phase2_prof::c::PREL_CALLS);
         const COPY_DEST: u32 = 0x400;
         const COPY_SOURCE: u32 = 0x800;
@@ -8456,9 +8411,20 @@ impl HostList {
             return None;
         }
         crate::phase2_prof::inc(crate::phase2_prof::c::PREL_RECORDED);
-        let record_commands = |list: &ID3D12GraphicsCommandList| -> windows::core::Result<()> {
-            // SAFETY: open command list; textures and barriers are valid.
+        let mut held = self.prelude.lock().unwrap_or_else(|e| e.into_inner());
+        if held.is_none() {
+            let _p2_pm = crate::phase2_prof::span(crate::phase2_prof::t::PREL_MAKE);
+            *held = take_prelude();
+        }
+        let record_into = |(allocator, list): &Prelude| -> windows::core::Result<()> {
+            // SAFETY: the prelude is not executing (every submission is waited
+            // for); the textures are live.
             unsafe {
+                {
+                    let _p2_pr = crate::phase2_prof::span(crate::phase2_prof::t::PREL_RESET);
+                    allocator.Reset()?;
+                    list.Reset(allocator, None)?;
+                }
                 if let Some(h) = host() {
                     crate::phase2_prof::gpu_stamp_frame_begin(&h.device, &h.queue, list);
                 }
@@ -8483,49 +8449,6 @@ impl HostList {
                 let _p2_pc = crate::phase2_prof::span(crate::phase2_prof::t::PREL_CLOSE);
                 list.Close()
             }
-        };
-        if preludes::on()
-            && let Some(h) = host()
-        {
-            let finished = FINISHED.load(Ordering::Relaxed);
-            let taken = {
-                let _p2_pm = crate::phase2_prof::span(crate::phase2_prof::t::PREL_MAKE);
-                preludes::take(&h.device, submission, finished)
-            };
-            let (_, list) = match taken {
-                Ok(pair) => pair,
-                Err(e) if e.code() == windows::Win32::Foundation::E_OUTOFMEMORY => {
-                    crate::residency::allocation_error(&e);
-                    h.reclaim_for_oom();
-                    match preludes::take(&h.device, submission, finished) {
-                        Ok(pair) => pair,
-                        Err(err) => fail(format_args!("no pooled host list for a state prelude ({err})")),
-                    }
-                }
-                Err(e) => fail(format_args!("no pooled host list for a state prelude ({e})")),
-            };
-            if let Err(e) = record_commands(&list) {
-                fail(format_args!("a pooled host state prelude did not record ({e})"));
-            }
-            let out = list.cast().ok();
-            preludes::recorded(submission, list);
-            return out;
-        }
-        let mut held = self.prelude.lock().unwrap_or_else(|e| e.into_inner());
-        if held.is_none() {
-            let _p2_pm = crate::phase2_prof::span(crate::phase2_prof::t::PREL_MAKE);
-            *held = take_prelude();
-        }
-        let record_into = |(allocator, list): &Prelude| -> windows::core::Result<()> {
-            // SAFETY: the prelude is not executing; allocator and list are live.
-            unsafe {
-                {
-                    let _p2_pr = crate::phase2_prof::span(crate::phase2_prof::t::PREL_RESET);
-                    allocator.Reset()?;
-                    list.Reset(allocator, None)?;
-                }
-            }
-            record_commands(list)
         };
         let mut recorded = match held.as_ref() {
             Some(p) => record_into(p),
@@ -8998,12 +8921,11 @@ impl HostList {
     /// and the state the buffer is in. Every batch of a recording has a place
     /// of its own: the executions before it may still read theirs.
     pub(crate) fn batch_place(&self) -> Option<(ID3D12Resource, u32, D3D12_RESOURCE_STATES)> {
-        use crate::indirect::batch::{SLOT, Shape};
-        let jobs = Shape::current().jobs;
+        use crate::indirect::batch::{JOBS, SLOT};
         let mut args = self.batch_args.lock().unwrap_or_else(|e| e.into_inner());
         let (buffer, i) = ((args.1 / BATCHES) as usize, args.1 % BATCHES);
         if buffer == args.0.len() {
-            let size = u64::from(BATCHES * jobs * SLOT);
+            let size = u64::from(BATCHES * JOBS * SLOT);
             let made = take_batch_buffer(size)?;
             args.0.push(made);
         }
@@ -9011,7 +8933,7 @@ impl HostList {
         // (Its first batch finds it as the recording before left it:
         // `batches_common`.)
         let state = if i == 0 { D3D12_RESOURCE_STATE_COMMON } else { D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT };
-        Some((args.0[buffer].clone(), i * jobs * SLOT, state))
+        Some((args.0[buffer].clone(), i * JOBS * SLOT, state))
     }
 
     /// Before the list closes: the scratch buffers of the batched clamps go
@@ -11755,10 +11677,25 @@ impl Host {
                 crate::capture::probe(&self.device, list, texture)
             };
             #[cfg(feature = "diagnostics")]
-            let watched = if composed {
-                None
-            } else {
+            let watched = if !composed {
                 crate::popwatch::take(&self.device, list, texture)
+            } else if crate::popwatch::on() {
+                // Two planes: the picture shown is the composite in the back
+                // buffer, so that is what is watched.
+                list.ResourceBarrier(&[transition(
+                    &back,
+                    D3D12_RESOURCE_STATE_COPY_DEST,
+                    D3D12_RESOURCE_STATE_COPY_SOURCE,
+                )]);
+                let taken = crate::popwatch::take(&self.device, list, &back);
+                list.ResourceBarrier(&[transition(
+                    &back,
+                    D3D12_RESOURCE_STATE_COPY_SOURCE,
+                    D3D12_RESOURCE_STATE_COPY_DEST,
+                )]);
+                taken
+            } else {
+                None
             };
             p.panel.draw(self, copy, &back, (width, height), format);
             #[cfg(not(feature = "diagnostics"))]
@@ -12030,44 +11967,7 @@ impl Host {
             );
             self.log_video_memory("right after that change");
         }
-        self.reserve_vram(&own);
         groups
-    }
-
-    /// Reserves a steady VRAM floor via `IDXGIAdapter3::SetVideoMemoryReservation`
-    /// (`JAXE_VRAM_RESERVE=0` disables) so Windows WDDM does not shrink our local
-    /// VRAM budget under background desktop apps and trigger 20-30x PCIe spills.
-    fn reserve_vram(&self, own: &DXGI_QUERY_VIDEO_MEMORY_INFO) {
-        static ON: OnceLock<bool> = OnceLock::new();
-        if !*ON.get_or_init(|| std::env::var_os("JAXE_VRAM_RESERVE").is_none_or(|v| v != "0")) {
-            return;
-        }
-        static RESERVED: AtomicU64 = AtomicU64::new(0);
-        let target = own
-            .AvailableForReservation
-            .min(own.Budget.saturating_mul(85) / 100);
-        if target < (256 << 20) {
-            return;
-        }
-        let prev = RESERVED.load(Ordering::Relaxed);
-        if prev != 0 && prev.abs_diff(target) < (256 << 20) {
-            return;
-        }
-        if let Some(adapter) = self.adapter.as_ref() {
-            // SAFETY: valid DXGIAdapter3 pointer and valid local segment group.
-            if unsafe {
-                adapter.SetVideoMemoryReservation(0, DXGI_MEMORY_SEGMENT_GROUP_LOCAL, target)
-            }
-            .is_ok()
-            {
-                RESERVED.store(target, Ordering::Relaxed);
-                tracing::info!(
-                    reserved_mb = target >> 20,
-                    budget_mb = own.Budget >> 20,
-                    "reserved local VRAM working set with WDDM (JAXE_VRAM_RESERVE=0: off)"
-                );
-            }
-        }
     }
 
     fn query_video_memory_groups(&self) -> [Option<DXGI_QUERY_VIDEO_MEMORY_INFO>; 2] {
@@ -12117,16 +12017,6 @@ impl Host {
     /// the common state (buffers move out of it implicitly).
     #[track_caller]
     pub(crate) fn shared_buffer(&self, size: u64) -> Option<(ID3D12Resource, *mut u8)> {
-        if size == crate::ahead::SIZE
-            && let Some(got) = crate::ahead::shared()
-        {
-            return Some(got);
-        }
-        self.shared_buffer_now(size)
-    }
-
-    #[track_caller]
-    pub(crate) fn shared_buffer_now(&self, size: u64) -> Option<(ID3D12Resource, *mut u8)> {
         let at = std::panic::Location::caller();
         let _p2_al = crate::phase2_prof::span(crate::phase2_prof::t::D3D_ALLOC_COMMIT);
         crate::phase2_prof::inc_by(crate::phase2_prof::c::D3D_ALLOC_BYTES, size);
@@ -12289,15 +12179,6 @@ impl Host {
     /// A device-local buffer shaders may write (unordered access) and indirect
     /// execution may read, starting in the common state.
     pub(crate) fn uav_buffer(&self, size: u64) -> Option<ID3D12Resource> {
-        if size == crate::ahead::SIZE
-            && let Some(got) = crate::ahead::card()
-        {
-            return Some(got);
-        }
-        self.uav_buffer_now(size)
-    }
-
-    pub(crate) fn uav_buffer_now(&self, size: u64) -> Option<ID3D12Resource> {
         let _p2_al = crate::phase2_prof::span(crate::phase2_prof::t::D3D_ALLOC_COMMIT);
         crate::phase2_prof::inc_by(crate::phase2_prof::c::D3D_ALLOC_BYTES, size);
         MADE[4].fetch_add(1, Ordering::Relaxed);

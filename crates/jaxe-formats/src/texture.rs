@@ -160,33 +160,6 @@ pub struct Tail {
     pub y: u32,
 }
 
-/// Packed GFX10.3 addressing parameters for GPU compute detiling of one
-/// 2D non-XOR tiled subresource (see [`Layout::gpu_detile_info`]).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct GpuDetileInfo {
-    /// Byte offset of this slice and mip inside the raw tiled texture buffer.
-    pub src_base: u32,
-    /// Width and height of this mip in elements (texels or 4x4 BC blocks).
-    pub width: u32,
-    pub height: u32,
-    /// Element size in bytes (4, 8, or 16).
-    pub element_bytes: u32,
-    /// Macro-block log2 dimensions (`bw = 1 << bw_log2`, `bh = 1 << bh_log2`).
-    pub bw_log2: u32,
-    pub bh_log2: u32,
-    /// Macro-block byte size log2 (`8`, `12`, or `16`).
-    pub block_log2: u32,
-    /// Macro-blocks per padded row (`mip.pitch >> bw_log2`).
-    pub blocks_per_row: u32,
-    /// Mip-tail element shift (`0` for non-tail mips).
-    pub tail_x: u32,
-    pub tail_y: u32,
-    /// Packed 4-bit target bit positions for intra-block X bits `0..bw_log2`.
-    pub x_bits: u32,
-    /// Packed 4-bit target bit positions for intra-block Y bits `0..bh_log2`.
-    pub y_bits: u32,
-}
-
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Layout {
     pub desc: Desc,
@@ -255,39 +228,6 @@ const MICRO: [[&[u8; 16]; 5]; 3] = [
         b"--------z0y0x0z1",
     ],
 ];
-
-/// Whether 256-byte micro-tile CPU detiling is enabled (`JAXE_MICROTILES=0`
-/// disables).
-fn microtiles_enabled() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("JAXE_MICROTILES").is_none_or(|v| v != "0"))
-}
-
-/// For each `chunk`-byte piece of a complete 2D 256-byte micro-tile's linear
-/// rows (`rows` rows), returns the piece index inside the tiled micro-tile.
-const fn micro_order(kind: usize, element_log2: usize, rows: usize, chunk: usize) -> [u8; 32] {
-    let pattern = MICRO[kind][element_log2];
-    let row_bytes = 256 / rows;
-    let mut order = [0; 32];
-    let mut i = 0;
-    while i < 256 / chunk {
-        let x = (i * chunk % row_bytes) >> element_log2;
-        let y = i * chunk / row_bytes;
-        let mut address = 0;
-        let mut bit = 0;
-        while bit < 8 {
-            let axis = pattern[2 * bit];
-            if axis == b'x' || axis == b'y' {
-                let coordinate = if axis == b'x' { x } else { y };
-                address |= ((coordinate >> (pattern[2 * bit + 1] - b'0')) & 1) << bit;
-            }
-            bit += 1;
-        }
-        order[i] = (address / chunk) as u8;
-        i += 1;
-    }
-    order
-}
 
 /// For each axis, the address bit each coordinate bit lands on.
 fn pattern(kind: usize, element_log2: u32, block_log2: u32) -> [Vec<u32>; 3] {
@@ -734,61 +674,6 @@ impl Layout {
             .map(|_| ())
     }
 
-    /// Packed GFX10.3 addressing parameters for GPU compute detiling of a
-    /// 2D non-XOR tiled subresource (`SW_256B/4KB/64KB_S/D`, single-sampled,
-    /// 4-, 8- or 16-byte elements). Returns `None` for linear, 3D/thick, XOR,
-    /// MSAA, 1-/2-byte, or >4 GiB layouts (caller falls back to CPU detile).
-    pub fn gpu_detile_info(&self, mip: u32, slice: u32) -> Option<GpuDetileInfo> {
-        if self.thick
-            || self.desc.dimension != Dimension::Tex2d
-            || self.desc.samples != 1
-            || self.desc.swizzle == Swizzle::LINEAR
-            || self.desc.swizzle.xor()
-            || self.desc.element_bytes < 4
-            || !self.addressable()
-        {
-            return None;
-        }
-        let m = self.mips.get(mip as usize)?;
-        if slice >= self.slices {
-            return None;
-        }
-        let block_log2 = self.desc.swizzle.block_log2()?;
-        if block_log2 == 0 || block_log2 > 16 {
-            return None;
-        }
-        let element_log2 = self.desc.element_bytes.trailing_zeros();
-        let kind = usize::from(self.desc.swizzle.display());
-        let axes = pattern(kind, element_log2, block_log2);
-        let [bw, bh, _] = self.block;
-        let bw_log2 = bw.trailing_zeros();
-        let bh_log2 = bh.trailing_zeros();
-        if bw_log2 > 8 || bh_log2 > 8 || axes[0].len() != bw_log2 as usize || axes[1].len() != bh_log2 as usize {
-            return None;
-        }
-        let pack = |bits: &[u32]| -> u32 {
-            bits.iter()
-                .enumerate()
-                .fold(0u32, |acc, (i, &bit)| acc | ((bit & 0xF) << (i * 4)))
-        };
-        let src_base = u32::try_from(u64::from(slice) * self.slice_size + m.offset).ok()?;
-        let (tail_x, tail_y) = m.tail.map_or((0, 0), |t| (t.x, t.y));
-        Some(GpuDetileInfo {
-            src_base,
-            width: m.width,
-            height: m.height,
-            element_bytes: self.desc.element_bytes,
-            bw_log2,
-            bh_log2,
-            block_log2,
-            blocks_per_row: m.pitch >> bw_log2,
-            tail_x,
-            tail_y,
-            x_bits: pack(&axes[0]),
-            y_bits: pack(&axes[1]),
-        })
-    }
-
     /// Copies one subresource out of tiled memory (the whole texture,
     /// [`Layout::size`] bytes, or the [`Layout::bytes_from`] of the mip)
     /// into linear rows: mip `mip` of array slice
@@ -881,13 +766,6 @@ impl Layout {
         let n = self.desc.element_bytes as usize;
         let bytes = m.width as usize * n;
         let linear = self.desc.swizzle == Swizzle::LINEAR;
-        if DETILE
-            && !linear
-            && microtiles_enabled()
-            && self.detile_microtiles(src, dst, m, first, row_pitch)
-        {
-            return Ok(());
-        }
         let regular = (!linear).then(|| self.row_runs(m)).flatten();
         // Irregular or unaligned views use their individual column addresses.
         let mut runs = Vec::new();
@@ -948,72 +826,6 @@ impl Layout {
             }
         }
         Ok(())
-    }
-
-    /// Detiles a 2D non-tail mip one 256-byte micro-tile at a time while its
-    /// cache lines are hot (ported from macbox-gdk / staged-copy microtiles).
-    /// Returns false (writing nothing) for thick/3D/tail/unaligned layouts.
-    fn detile_microtiles(&self, src: &[u8], dst: &mut [u8], m: &Mip, slice: u32, pitch: usize) -> bool {
-        if self.thick
-            || m.depth != 1
-            || m.tail.is_some()
-            || self.desc.samples != 1
-            || self.desc.swizzle.xor()
-            || self.pattern.axes[0].is_empty()
-            || !self.alignment.is_power_of_two()
-            || self.alignment < 256
-        {
-            return false;
-        }
-        match (self.desc.swizzle.display(), self.desc.element_bytes) {
-            (false, 1) => self.micro_rows::<0, 0, 16, 16>(src, dst, m, slice, pitch),
-            (true, 1) => self.micro_rows::<1, 0, 16, 8>(src, dst, m, slice, pitch),
-            (false, 2) => self.micro_rows::<0, 1, 8, 16>(src, dst, m, slice, pitch),
-            (true, 2) => self.micro_rows::<1, 1, 8, 16>(src, dst, m, slice, pitch),
-            (false, 4) => self.micro_rows::<0, 2, 8, 16>(src, dst, m, slice, pitch),
-            (true, 4) => self.micro_rows::<1, 2, 8, 16>(src, dst, m, slice, pitch),
-            (false, 8) => self.micro_rows::<0, 3, 4, 16>(src, dst, m, slice, pitch),
-            (true, 8) => self.micro_rows::<1, 3, 4, 16>(src, dst, m, slice, pitch),
-            (false, 16) => self.micro_rows::<0, 4, 4, 16>(src, dst, m, slice, pitch),
-            (true, 16) => self.micro_rows::<1, 4, 4, 32>(src, dst, m, slice, pitch),
-            _ => false,
-        }
-    }
-
-    fn micro_rows<const KIND: usize, const ELEMENT_LOG2: usize, const ROWS: usize, const CHUNK: usize>(
-        &self,
-        src: &[u8],
-        dst: &mut [u8],
-        m: &Mip,
-        slice: u32,
-        pitch: usize,
-    ) -> bool {
-        let row_bytes = 256 / ROWS;
-        let width = row_bytes >> ELEMENT_LOG2;
-        if !(m.width as usize).is_multiple_of(width) || !(m.height as usize).is_multiple_of(ROWS) {
-            return false;
-        }
-        let order = const { micro_order(KIND, ELEMENT_LOG2, ROWS, CHUNK) };
-        let base = (u64::from(self.split(slice).0) * self.slice_size + m.offset) as usize;
-        let block_width = self.block[0] as usize;
-        let shift = self.alignment.trailing_zeros();
-        let x_offsets = &self.pattern.axes[0];
-        for y in (0..m.height as usize).step_by(ROWS) {
-            let row = base + self.row(m, y as u32, 0) as usize;
-            for x in (0..m.width as usize).step_by(width) {
-                let at = row + ((x >> block_width.trailing_zeros()) << shift) + x_offsets[x & (block_width - 1)] as usize;
-                let tile = src[at..at + 256].as_chunks::<CHUNK>().0;
-                let left = (x << ELEMENT_LOG2) + y * pitch;
-                for dy in 0..ROWS {
-                    let first = left + dy * pitch;
-                    let dst_chunks = dst[first..first + row_bytes].as_chunks_mut::<CHUNK>().0;
-                    for (dx, chunk) in dst_chunks.iter_mut().enumerate() {
-                        *chunk = tile[order[dy * (row_bytes / CHUNK) + dx] as usize];
-                    }
-                }
-            }
-        }
-        true
     }
 
     /// Borrow the run offsets for a row inside one tile (including shifted
@@ -1846,120 +1658,5 @@ mod tests {
             Err(Error::TooSmall)
         );
         assert_eq!(l.offset(0, 64, 0, 0), Err(Error::Invalid));
-    }
-
-    #[test]
-    fn gpu_detile_info_matches_layout_offset_across_all_modes() {
-        let scatter = |coord: u32, map_bits: u32, nbits: u32| -> u32 {
-            let mut off = 0u32;
-            for i in 0..8u32 {
-                if i < nbits && ((coord >> i) & 1) != 0 {
-                    off |= 1u32 << ((map_bits >> (i * 4)) & 0xF);
-                }
-            }
-            off
-        };
-        let swizzles = [
-            Swizzle::SW_256B_S,
-            Swizzle::SW_256B_D,
-            Swizzle::SW_4KB_S,
-            Swizzle::SW_4KB_D,
-            Swizzle::SW_64KB_S,
-            Swizzle::SW_64KB_D,
-        ];
-        for swizzle in swizzles {
-            for &(element_bytes, block) in &[(4u32, 1u32), (8, 4), (16, 4), (16, 1)] {
-                let d = Desc {
-                    dimension: Dimension::Tex2d,
-                    width: 260,
-                    height: 140,
-                    depth: 2,
-                    mips: 7,
-                    element_bytes,
-                    block,
-                    samples: 1,
-                    swizzle,
-                };
-                let layout = Layout::new(&d).unwrap();
-                for slice in 0..layout.slices {
-                    for mip in 0..d.mips {
-                        let info = layout
-                            .gpu_detile_info(mip, slice)
-                            .expect("2D non-XOR >=4B layout must support GPU detile");
-                        for y in 0..info.height {
-                            for x in 0..info.width {
-                                let xs = x + info.tail_x;
-                                let ys = y + info.tail_y;
-                                let block_idx = (ys >> info.bh_log2) * info.blocks_per_row + (xs >> info.bw_log2);
-                                let in_block = scatter(xs & ((1u32 << info.bw_log2) - 1), info.x_bits, info.bw_log2)
-                                    | scatter(ys & ((1u32 << info.bh_log2) - 1), info.y_bits, info.bh_log2);
-                                let gpu_off = u64::from(info.src_base)
-                                    + (u64::from(block_idx) << info.block_log2)
-                                    + u64::from(in_block);
-                                let ref_off = layout.offset(mip, x, y, slice).unwrap();
-                                assert_eq!(
-                                    gpu_off, ref_off,
-                                    "mismatch at swizzle={swizzle:?} bpe={element_bytes} slice={slice} mip={mip} ({x},{y})"
-                                );
-                            }
-                        }
-                    }
-                }
-            }
-        }
-    }
-
-    #[test]
-    fn detile_microtiles_matches_layout_offset_across_all_modes() {
-        let swizzles = [
-            Swizzle::SW_256B_S,
-            Swizzle::SW_256B_D,
-            Swizzle::SW_4KB_S,
-            Swizzle::SW_4KB_D,
-            Swizzle::SW_64KB_S,
-            Swizzle::SW_64KB_D,
-        ];
-        for swizzle in swizzles {
-            for &(element_bytes, block) in &[(1u32, 1u32), (2, 1), (4, 1), (8, 4), (16, 4), (16, 1)] {
-                let d = Desc {
-                    dimension: Dimension::Tex2d,
-                    width: 1024,
-                    height: 512,
-                    depth: 2,
-                    mips: 4,
-                    element_bytes,
-                    block,
-                    samples: 1,
-                    swizzle,
-                };
-                let layout = Layout::new(&d).unwrap();
-                let tiled: Vec<u8> = (0..layout.size as usize)
-                    .map(|i| ((i.wrapping_mul(37)) ^ (i >> 5)) as u8)
-                    .collect();
-                let mut used = 0usize;
-                for slice in 0..layout.slices {
-                    for mip in 0..d.mips {
-                        let m = &layout.mips[mip as usize];
-                        let pitch = (m.width as usize * element_bytes as usize).next_multiple_of(256);
-                        let mut got = vec![0u8; pitch * m.height as usize];
-                        if layout.detile_microtiles(&tiled, &mut got, m, slice, pitch) {
-                            used += 1;
-                            for y in 0..m.height {
-                                for x in 0..m.width {
-                                    let src_off = layout.offset(mip, x, y, slice).unwrap() as usize;
-                                    let dst_off = y as usize * pitch + x as usize * element_bytes as usize;
-                                    assert_eq!(
-                                        &got[dst_off..dst_off + element_bytes as usize],
-                                        &tiled[src_off..src_off + element_bytes as usize],
-                                        "mismatch at swizzle={swizzle:?} bpe={element_bytes} slice={slice} mip={mip} ({x},{y})"
-                                    );
-                                }
-                            }
-                        }
-                    }
-                }
-                assert!(used > 0, "expected micro-tile fast path for {swizzle:?} bpe={element_bytes}");
-            }
-        }
     }
 }

@@ -541,40 +541,7 @@ struct Scheduler {
 /// console's: about 10x per level, counted against request sizes.
 const COST: [u64; 3] = [100, 10, 1];
 /// The console's default staging buffer.
-const STAGING: u64 = 128 << 20;
-
-/// Whether DirectStorage wakes only as many idle workers as needed rather than
-/// broadcasting `notify_all()` to every worker (`JAXE_DSTORAGE_WAKE=all` reverts).
-fn wake_one_mode() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| {
-        !std::env::var("JAXE_DSTORAGE_WAKE")
-            .ok()
-            .is_some_and(|v| v.trim().eq_ignore_ascii_case("all"))
-    })
-}
-
-/// Whether DirectStorage schedules the oldest submitted batch first in each
-/// priority class (`JAXE_DSTORAGE_ORDER=fair` reverts to virtual-clock round-robin).
-fn order_oldest() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| {
-        !std::env::var("JAXE_DSTORAGE_ORDER")
-            .ok()
-            .is_some_and(|v| v.trim().eq_ignore_ascii_case("fair"))
-    })
-}
-
-fn wake_workers(scheduler: &Scheduler, count: usize) {
-    if !wake_one_mode() {
-        scheduler.work.notify_all();
-        return;
-    }
-    let n = count.clamp(1, 32);
-    for _ in 0..n {
-        scheduler.work.notify_one();
-    }
-}
+const STAGING: u64 = 32 << 20;
 
 struct Lanes {
     lanes: HashMap<u64, Lane>,
@@ -810,27 +777,6 @@ pub(crate) mod stream_log {
 
 /// A worker: runs the next read of the most deserving queue.
 fn work(scheduler: &'static Scheduler) {
-    #[cfg(windows)]
-    {
-        use windows_sys::Win32::System::Threading::{
-            GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_BELOW_NORMAL,
-            THREAD_PRIORITY_LOWEST,
-        };
-        let prio = std::env::var("JAXE_DSTORAGE_PRIORITY")
-            .ok()
-            .and_then(|v| v.trim().parse::<i32>().ok())
-            .unwrap_or(-1);
-        if prio <= -2 {
-            // SAFETY: lowers priority of this DirectStorage worker thread only.
-            unsafe { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_LOWEST) };
-        } else if prio < 0 {
-            // SAFETY: lowers priority of this DirectStorage worker thread only.
-            unsafe { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL) };
-        }
-        // Steer bulk decompression/IO workers onto E-cores on hybrid CPUs (e.g. i7-13700K)
-        // so they act as a dedicated streaming co-processor without preempting P-cores.
-        jaxe_gpu::cores::keep_on_efficiency_cores("dstorage");
-    }
     let mut lanes = scheduler.lock();
     loop {
         let Some(job) = lanes.start() else {
@@ -852,8 +798,7 @@ fn work(scheduler: &'static Scheduler) {
         lanes.finish(&job, result);
         lanes.count(&job, started);
         if std::mem::take(&mut lanes.starved) {
-            let waiting: usize = lanes.lanes.values().map(|l| l.reads.len()).sum();
-            wake_workers(scheduler, waiting);
+            scheduler.work.notify_all();
         }
         scheduler.finished.notify_all();
     }
@@ -899,17 +844,10 @@ impl Lanes {
     fn start(&mut self) -> Option<Job> {
         let busy = || self.lanes.iter().filter(|(_, l)| !l.reads.is_empty());
         let (_, class) = busy().map(|(_, l)| (self.clock[l.class], l.class)).min()?;
-        let (_, _, id) = if order_oldest() {
-            busy()
-                .filter(|(_, l)| l.class == class)
-                .filter_map(|(&id, l)| Some((0u64, l.reads.front()?.0, id)))
-                .min()?
-        } else {
-            busy()
-                .filter(|(_, l)| l.class == class)
-                .filter_map(|(&id, l)| Some((l.clock, l.reads.front()?.0, id)))
-                .min()?
-        };
+        let (_, _, id) = busy()
+            .filter(|(_, l)| l.class == class)
+            .filter_map(|(&id, l)| Some((l.clock, l.reads.front()?.0, id)))
+            .min()?;
         let lane = self.lanes.get_mut(&id)?;
         let &(seq, Read { request, note }) = lane.reads.front()?;
         let staging = staging_bytes(&request);
@@ -1394,9 +1332,8 @@ fn queue(this: QueueRef, command: Command) {
                 commands = lane.unsubmitted.len(),
                 "dstorage: a queue full of commands that are not submitted submits itself"
             );
-            let n = lane.unsubmitted.len();
             lanes.submit(id, true);
-            wake_workers(scheduler, n);
+            scheduler.work.notify_all();
             continue;
         }
         lanes = scheduler
@@ -1409,9 +1346,8 @@ fn queue(this: QueueRef, command: Command) {
     };
     lane.unsubmitted.push(command);
     if half_submits() && lane.unsubmitted.len() >= (lane.capacity / 2).max(1) {
-        let n = lane.unsubmitted.len();
         lanes.submit(id, true);
-        wake_workers(scheduler, n);
+        scheduler.work.notify_all();
     }
 }
 
@@ -1429,7 +1365,7 @@ extern "system" fn submit(this: QueueRef) {
     let pending = lanes.lanes.get(&id).map_or(0, |l| l.unsubmitted.len());
     tracing::debug!(commands = pending, "dstorage: submit");
     lanes.submit(id, false);
-    wake_workers(scheduler, pending);
+    scheduler.work.notify_all();
 }
 
 /// Ends the queue whatever its reference count: what was not started never

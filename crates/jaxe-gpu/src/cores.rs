@@ -117,46 +117,6 @@ fn fast_by_class(sets: &[(u32, u8, u8)]) -> Vec<u32> {
     if fast.len() == sets.len() { Vec::new() } else { fast }
 }
 
-/// The sets of slower efficiency classes (e.g. Intel E-cores on hybrid CPUs
-/// such as i7-13700K), when there are at least 4 of them. Empty on symmetric
-/// CPUs.
-fn efficiency_by_class(sets: &[(u32, u8, u8)]) -> Vec<u32> {
-    let Some(best) = sets.iter().map(|c| c.1).max() else {
-        return Vec::new();
-    };
-    let slow: Vec<u32> = sets.iter().filter(|c| c.1 < best).map(|c| c.0).collect();
-    if slow.len() < 4 { Vec::new() } else { slow }
-}
-
-/// Whether background bulk pools (DirectStorage decompression, buffer
-/// pre-allocator, retired disposal, background PSO workers) are steered to
-/// efficiency cores on hybrid CPUs (`JAXE_ECORE_OFFLOAD=0` disables).
-fn ecore_offload() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("JAXE_ECORE_OFFLOAD").is_none_or(|v| v != "0"))
-}
-
-/// Steers a background worker thread onto efficiency cores (E-cores) on hybrid
-/// CPUs (such as Intel 12th/13th/14th-gen P+E parts) so bulk decompression,
-/// shader compilation, and disposal never preempt P-core frame pacing.
-/// No-op on symmetric CPUs or when `JAXE_ECORE_OFFLOAD=0`.
-pub fn keep_on_efficiency_cores(what: &str) {
-    use windows_sys::Win32::System::Threading::{GetCurrentThread, SetThreadSelectedCpuSets};
-    if stage() == 0 || !ecore_offload() {
-        return;
-    }
-    static SLOW: std::sync::OnceLock<Vec<u32>> = std::sync::OnceLock::new();
-    let slow = SLOW.get_or_init(|| efficiency_by_class(cached_cpu_sets()));
-    if slow.is_empty() {
-        return;
-    }
-    // SAFETY: current thread handle and valid system CPU set IDs.
-    let ok = unsafe { SetThreadSelectedCpuSets(GetCurrentThread(), slow.as_ptr(), slow.len() as u32) };
-    if ok != 0 {
-        tracing::debug!(what, ecores = slow.len(), "background worker pinned to efficiency cores");
-    }
-}
-
 /// The sets on the largest last-level cache (`l3`: bytes by set id), if
 /// another one is smaller and the largest serves at least eight sets.
 fn fast_by_cache(sets: &[(u32, u8, u8)], l3: &[(u32, u32)]) -> Vec<u32> {
@@ -201,22 +161,16 @@ fn one_core(sets: &[(u32, u8, u8)]) -> Option<(Vec<u32>, Vec<u32>)> {
 }
 
 /// Whether the submitting thread has a fast core to itself, as far as this
-/// process goes (`JAXE_LANE_CORE=1`, auto-enabled on hybrid CPUs with >=6
-/// P-cores or symmetric CPUs with >=8 physical cores unless `JAXE_LANE_CORE=0`).
+/// process goes (`JAXE_LANE_CORE=1`): nothing else of it runs on the
+/// core's two threads. It was the one a frame waited for (94 % of it in a
+/// street), and shared its core's units with whatever ran beside it.
 fn lane_core() -> bool {
     #[cfg(feature = "diagnostics")]
     if let Some(on) = crate::ab::pick("JAXE_LANE_CORE") {
         return on;
     }
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| match std::env::var_os("JAXE_LANE_CORE") {
-        Some(v) => v != "0",
-        None => {
-            let sets = cached_cpu_sets();
-            let has_ecores = !efficiency_by_class(sets).is_empty();
-            has_ecores && one_core(sets).is_some()
-        }
-    })
+    *ON.get_or_init(|| std::env::var_os("JAXE_LANE_CORE").is_some_and(|v| v == "1"))
 }
 
 /// Threads that asked: a handle of each, and whether it is the submitting one.

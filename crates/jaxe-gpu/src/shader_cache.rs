@@ -143,10 +143,6 @@ fn build() -> [u8; BUILD_LEN] {
         if jaxe_shader::emit::constants_raw() {
             bytes.extend_from_slice(b"JAXE_PORT_CBV=1");
         }
-        if let Some(form) = jaxe_shader::emit::legacy_mul_key() {
-            bytes.extend_from_slice(b"JAXE_LEGACY_MUL=");
-            bytes.extend_from_slice(form.as_bytes());
-        }
         bytes
     });
     let mut hash = blake3::Hasher::new();
@@ -160,118 +156,6 @@ fn build() -> [u8; BUILD_LEN] {
 /// What tells one set of translations from another ([`build`]).
 pub(crate) fn translation() -> [u8; BUILD_LEN] {
     build()
-}
-
-/// Hex digest of the current translation key (for `jaxe warm --check`).
-pub fn translation_key() -> String {
-    build().iter().map(|b| format!("{b:02x}")).collect()
-}
-
-/// The translation of a linked mesh + optional pixel shader pair (when the
-/// standalone mesh shader exceeded D3D12's 32 KiB output budget), persisted
-/// in the content-addressed shader cache across runs.
-pub(crate) fn host_linked(
-    ms: &[u8],
-    ps: Option<&[u8]>,
-) -> Result<(HostShader, Option<HostShader>), String> {
-    let translate = |ms_bytes: &[u8], ps_bytes: Option<&[u8]>| {
-        jaxe_shader::emit::translate_linked(ms_bytes, ps_bytes).map_err(|e| e.to_string())
-    };
-    let Some(cache) = CACHE.get() else {
-        return translate(ms, ps);
-    };
-    struct LinkedConverter<'a, F> {
-        ms: &'a [u8],
-        ps: Option<&'a [u8]>,
-        translate: F,
-        source: &'a str,
-        ran: AtomicBool,
-    }
-    impl<F: Fn(&[u8], Option<&[u8]>) -> Result<(HostShader, Option<HostShader>), String> + Send + Sync>
-        Converter for LinkedConverter<'_, F>
-    {
-        fn id(&self) -> &'static str {
-            "shader.linked.dxil"
-        }
-        fn version(&self) -> u32 {
-            1
-        }
-        fn convert(&self, _input: &[u8]) -> anyhow::Result<Vec<u8>> {
-            self.ran.store(true, Ordering::Relaxed);
-            let (ms_host, ps_host) =
-                (self.translate)(self.ms, self.ps).map_err(anyhow::Error::msg)?;
-            let ms_enc = encode(&ms_host, self.source);
-            let ps_enc = ps_host.as_ref().map(|p| encode(p, self.source));
-            let mut out = Vec::with_capacity(
-                12 + ms_enc.len() + ps_enc.as_ref().map_or(0, Vec::len),
-            );
-            out.extend_from_slice(b"VLK1");
-            out.extend_from_slice(&(ms_enc.len() as u32).to_le_bytes());
-            out.extend_from_slice(&ms_enc);
-            match ps_enc {
-                Some(bytes) => {
-                    out.push(1);
-                    out.extend_from_slice(&(bytes.len() as u32).to_le_bytes());
-                    out.extend_from_slice(&bytes);
-                }
-                None => out.push(0),
-            }
-            Ok(out)
-        }
-    }
-    let b = build();
-    let mut input = Vec::with_capacity(BUILD_LEN + 8 + ms.len() + ps.map_or(0, <[u8]>::len));
-    input.extend_from_slice(&b);
-    input.extend_from_slice(&(ms.len() as u32).to_le_bytes());
-    input.extend_from_slice(ms);
-    if let Some(p) = ps {
-        input.push(1);
-        input.extend_from_slice(&(p.len() as u32).to_le_bytes());
-        input.extend_from_slice(p);
-    } else {
-        input.push(0);
-    }
-    let decode_linked = |bytes: &[u8]| -> Option<(HostShader, Option<HostShader>)> {
-        let rest = bytes.strip_prefix(b"VLK1")?;
-        let (ms_len_b, rest) = rest.split_first_chunk::<4>()?;
-        let ms_len = u32::from_le_bytes(*ms_len_b) as usize;
-        let (ms_bytes, rest) = rest.split_at_checked(ms_len)?;
-        let (ms_host, _) = decode(ms_bytes)?;
-        let (&has_ps, rest) = rest.split_first()?;
-        let ps_host = if has_ps != 0 {
-            let (ps_len_b, rest) = rest.split_first_chunk::<4>()?;
-            let ps_len = u32::from_le_bytes(*ps_len_b) as usize;
-            let (ps_bytes, _) = rest.split_at_checked(ps_len)?;
-            let (ps_host, _) = decode(ps_bytes)?;
-            Some(ps_host)
-        } else {
-            None
-        };
-        Some((ms_host, ps_host))
-    };
-    let converter = LinkedConverter {
-        ms,
-        ps,
-        translate: &translate,
-        source: SOURCE,
-        ran: AtomicBool::new(false),
-    };
-    for _ in 0..2 {
-        let path = cache
-            .get_or_convert(&converter, &input)
-            .map_err(|e| format!("{e:#}"))?;
-        if let Some(pair) = std::fs::read(&path).ok().and_then(|raw| decode_linked(&raw)) {
-            if converter.ran.load(Ordering::Relaxed) {
-                MISSES.fetch_add(1, Ordering::Relaxed);
-            } else {
-                HITS.fetch_add(1, Ordering::Relaxed);
-            }
-            return Ok(pair);
-        }
-        let _ = std::fs::remove_file(&path);
-    }
-    MISSES.fetch_add(1, Ordering::Relaxed);
-    translate(ms, ps)
 }
 
 /// Puts the translation of `container` into the cache before any title asks

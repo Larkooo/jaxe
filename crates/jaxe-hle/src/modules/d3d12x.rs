@@ -93,18 +93,6 @@ pub fn use_shader_cache(dir: std::path::PathBuf) {
     let _ = dir;
 }
 
-/// Hex digest of the active shader translation settings (for `jaxe warm --check`).
-pub fn translation_key() -> String {
-    #[cfg(windows)]
-    {
-        jaxe_gpu::shader_cache::translation_key()
-    }
-    #[cfg(not(windows))]
-    {
-        String::new()
-    }
-}
-
 pub(crate) fn module() -> HleModule {
     HleModule {
         name: "d3d12x",

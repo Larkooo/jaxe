@@ -61,12 +61,6 @@ pub(crate) struct Staging {
     once: std::sync::atomic::AtomicBool,
     /// The staging buffer's bytes (counted in `STAGED` while it lives).
     bytes: u64,
-    /// Total D3D12 linear footprint bytes for `footprints` (equals `bytes` on
-    /// CPU detile; holds the VRAM scratch size when `gpu_detile` is true).
-    linear_bytes: u64,
-    /// When true, `buffer` holds raw Xbox tiled bytes and `PreludeUpload::record`
-    /// detiles them on the GPU via `crate::texdetile` before `CopyTextureRegion`.
-    gpu_detile: bool,
     /// The title texture's shape, for `crate::texstore`.
     shape: crate::texstore::Shape,
     memory: *const u8,
@@ -748,9 +742,6 @@ thread_local! {
     /// The thread records the upload of a texture picked by index, of which
     /// that many bytes were found mapped just now (`u64::MAX`: not asked).
     pub(crate) static PICKING: std::cell::Cell<Option<u64>> = const { std::cell::Cell::new(None) };
-    /// True while `texture::ahead::claim` is allocating staging for the COPY
-    /// queue (which cannot run compute shaders, so it must stay CPU-detiled).
-    pub(crate) static IN_AHEAD: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 /// Whether a staging buffer made for one upload of a texture picked by index
@@ -977,23 +968,6 @@ impl PreludeUpload {
         }
         // The staging buffer lives as long as `self.staging`, which the list's
         // deferred steps hold until the list is reset after GPU completion.
-        if self.staging.gpu_detile {
-            crate::texdetile::record(
-                host_list,
-                cmd_list,
-                &self.staging.buffer,
-                self.staging.base,
-                self.staging.read,
-                self.staging.linear_bytes,
-                &self.staging.layout,
-                self.staging.first,
-                self.staging.level0,
-                self.staging.mips,
-                &self.staging.footprints,
-                texture,
-            );
-            return;
-        }
         for (i, footprint) in self.staging.footprints.iter().enumerate() {
             let to = D3D12_TEXTURE_COPY_LOCATION {
                 // SAFETY: a borrowed pointer the location never releases.
@@ -1592,40 +1566,10 @@ impl Staging {
                 let start = footprint.Offset as usize;
                 let end = start
                     .saturating_add(depth_pitch.saturating_mul(f.Depth as usize))
-                    .min(self.linear_bytes as usize);
+                    .min(self.bytes as usize);
                 DetilePart { mip, slice, range: start..end, pitch, depth_pitch }
             },
         );
-        if self.gpu_detile {
-            // Validate every subresource against the linear footprint sizes
-            // before copying raw tiled bytes sequentially into Write-Combined
-            // upload memory (full PCIe burst speed; GPU detiles in prelude).
-            for DetilePart { mip, slice, range, pitch, depth_pitch } in parts {
-                if range.end > self.linear_bytes as usize {
-                    tracing::warn!(mip, slice, "texture not GPU-detiled (range past linear_bytes)");
-                    return false;
-                }
-                if let Err(e) = self.layout.check_detile(tiled.len(), mip, slice, range.len(), pitch, depth_pitch) {
-                    tracing::warn!(?e, mip, slice, "texture not GPU-detiled");
-                    return false;
-                }
-            }
-            let alloc = self.bytes as usize;
-            if tiled.len() > alloc {
-                tracing::warn!(tiled = tiled.len(), alloc, "raw tiled buffer too small for GPU detile");
-                return false;
-            }
-            // SAFETY: mapped upload allocation holds `alloc >= tiled.len()` bytes;
-            // refreshes are serialized by `last`.
-            unsafe {
-                std::ptr::copy_nonoverlapping(tiled.as_ptr(), self.data, tiled.len());
-                if alloc > tiled.len() {
-                    std::ptr::write_bytes(self.data.add(tiled.len()), 0, alloc - tiled.len());
-                }
-            }
-            self.dirty.store(true, Release);
-            return true;
-        }
         // SAFETY: the mapped staging allocation (or its pool piece) holds
         // exactly this byte range. Refreshes are serialized by `last`.
         let staging = unsafe { std::slice::from_raw_parts_mut(self.data, self.bytes as usize) };
@@ -2027,15 +1971,7 @@ fn staging(resource: This, copy: &crate::resource::HostTexture, first: u32) -> O
             Some(&mut total),
         );
     }
-    let gpu_detile = !on_demand
-        && !IN_AHEAD.get()
-        && crate::texdetile::can_use(host, &layout, read, total, first, mips, &footprints);
-    let alloc_bytes = if gpu_detile {
-        (read as u64).next_multiple_of(16)
-    } else {
-        total
-    };
-    let (piece, buffer, base, data) = match crate::pool::staging(host, alloc_bytes) {
+    let (piece, buffer, base, data) = match crate::pool::staging(host, total) {
         Some((piece, buffer, base, data)) => (Some(piece), buffer, base, data),
         None => {
             // (`JAXE_RESIDENCY=1` or NON_LOCAL ring cap: no buffer of its own
@@ -2045,7 +1981,7 @@ fn staging(resource: This, copy: &crate::resource::HostTexture, first: u32) -> O
             let deferred = crate::residency::take_staging_deferred();
             let over_shared = speculative
                 && host.video_memory().is_some_and(|[_, _, s_budget, s_used]| {
-                    s_budget > 0 && u128::from(s_used + alloc_bytes) * 100 >= u128::from(s_budget) * 75
+                    s_budget > 0 && u128::from(s_used + total) * 100 >= u128::from(s_budget) * 75
                 });
             if deferred
                 || over_shared
@@ -2055,7 +1991,7 @@ fn staging(resource: This, copy: &crate::resource::HostTexture, first: u32) -> O
                 crate::residency::note_staging_deferred();
                 return None;
             }
-            let (buffer, data) = host.upload_buffer(alloc_bytes)?;
+            let (buffer, data) = host.upload_buffer(total)?;
             crate::host::name(&buffer, || {
                 format!(
                     "staging of {resource:?} {}x{}x{} f{}",
@@ -2065,9 +2001,9 @@ fn staging(resource: This, copy: &crate::resource::HostTexture, first: u32) -> O
             (None, buffer, 0, data)
         }
     };
-    tracing::debug!(?desc, total, alloc_bytes, gpu_detile, "texture contents uploaded from title memory");
+    tracing::debug!(?desc, total, "texture contents uploaded from title memory");
     STAGED[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    STAGED[1].fetch_add(alloc_bytes, std::sync::atomic::Ordering::Relaxed);
+    STAGED[1].fetch_add(total, std::sync::atomic::Ordering::Relaxed);
     let s = Arc::new(Staging {
         buffer,
         base,
@@ -2083,9 +2019,7 @@ fn staging(resource: This, copy: &crate::resource::HostTexture, first: u32) -> O
         serial: copy.serial,
         holds: copy.holds.clone(),
         once: std::sync::atomic::AtomicBool::new(once() && !on_demand && PICKING.get().is_some()),
-        bytes: alloc_bytes,
-        linear_bytes: total,
-        gpu_detile,
+        bytes: total,
         shape: desc.shape(),
         memory,
         last: Mutex::default(),

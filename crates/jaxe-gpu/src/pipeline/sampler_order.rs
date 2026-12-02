@@ -149,13 +149,6 @@ struct Order {
 }
 
 static ORDER: Mutex<Option<Order>> = Mutex::new(None);
-static FOLDER: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
-
-/// Sets the folder where `static-samplers.txt` lives when the pipeline library
-/// itself is not active (for example inside `jaxe warm` worker processes).
-pub(crate) fn use_folder(dir: PathBuf) {
-    let _ = FOLDER.set(dir);
-}
 
 /// Samplers added to the list in this run.
 pub(crate) static NEW: AtomicU64 = AtomicU64::new(0);
@@ -193,7 +186,7 @@ impl Order {
     /// The file's samplers, each made in its turn.
     fn begin(device: &ID3D12Device) -> Order {
         let began = std::time::Instant::now();
-        let file = FOLDER.get().cloned().or_else(super::library::folder).map(|d| d.join(FILE));
+        let file = super::library::folder().map(|d| d.join(FILE));
         let text = file.as_ref().and_then(|f| std::fs::read_to_string(f).ok()).unwrap_or_default();
         let mut order = Order { listed: Listed::of(&text), kept: Vec::new(), file, over: 0 };
         let mut refused = 0u32;

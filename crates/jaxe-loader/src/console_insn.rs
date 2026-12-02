@@ -379,29 +379,14 @@ pub(crate) unsafe fn emulate(ctx: &mut CONTEXT) -> i32 {
     // SAFETY: `n` bytes at `rip` are readable.
     let code = unsafe { std::slice::from_raw_parts(rip as *const u8, n) };
     let Some((what, len)) = decode::decode(code) else { return 0 };
-    // Lock-free once-per-instruction-kind log guard (avoids taking a global mutex on every #UD).
-    let kind_bit = match what {
-        ConsoleOnly::Clwb => 1u32 << 0,
-        ConsoleOnly::Monitorx => 1u32 << 1,
-        ConsoleOnly::Mwaitx => 1u32 << 2,
-        ConsoleOnly::Clzero => 1u32 << 3,
-        ConsoleOnly::ClzeroLoop { .. } => 1u32 << 4,
-        ConsoleOnly::Rdpru => 1u32 << 5,
-        ConsoleOnly::Rdpid(_) => 1u32 << 6,
-        ConsoleOnly::Extrq { .. } => 1u32 << 7,
-        ConsoleOnly::Insertq { .. } => 1u32 << 8,
-        ConsoleOnly::Ud2 => 1u32 << 9,
-    };
-    static SEEN_MASK: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
-    if SEEN_MASK.load(std::sync::atomic::Ordering::Relaxed) & kind_bit == 0
-        && SEEN_MASK.fetch_or(kind_bit, std::sync::atomic::Ordering::Relaxed) & kind_bit == 0
-        && what != ConsoleOnly::Ud2
+    static SEEN: std::sync::Mutex<Vec<std::mem::Discriminant<ConsoleOnly>>> = std::sync::Mutex::new(Vec::new());
+    if let Ok(mut seen) = SEEN.lock()
+        && !seen.contains(&std::mem::discriminant(&what))
     {
-        tracing::warn!(
-            instruction = ?what,
-            at = format_args!("{rip:#x}"),
-            "a console CPU instruction this CPU lacks: emulated (logged once)"
-        );
+        seen.push(std::mem::discriminant(&what));
+        if what != ConsoleOnly::Ud2 {
+            tracing::warn!(instruction = ?what, at = format_args!("{rip:#x}"), "a console CPU instruction this CPU lacks: emulated (logged once)");
+        }
     }
     #[cfg(feature = "diagnostics")]
     if what != ConsoleOnly::Ud2 {

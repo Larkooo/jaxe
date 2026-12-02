@@ -226,12 +226,6 @@ pub(crate) struct Module {
     named: Vec<(String, Vec<Md>)>,
     /// See [`Tag`]: by instruction.
     tags: HashMap<u32, Tag>,
-    /// Legacy-mul selects (`JAXE_LEGACY_MUL=data`) eligible for finiteness pruning.
-    pub(crate) legacy: std::collections::HashSet<u32>,
-    /// Whether memory/constant/input reads are assumed finite (`JAXE_LEGACY_MUL=data`).
-    pub(crate) finite_reads: bool,
-    /// Cached result of `Module::nonfinite()` within one optimisation round.
-    nonfinite_cache: Option<Vec<bool>>,
 }
 
 impl Module {
